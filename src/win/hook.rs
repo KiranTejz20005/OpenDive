@@ -37,6 +37,9 @@ struct State {
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 /// Set while a task runs: only then does the person's input interrupt.
 pub static AGENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while both hooks are installed and their message loop runs. Without
+/// them Esc twice can't stop the agent, so the computer refuses to act.
+pub static HOOK_ALIVE: AtomicBool = AtomicBool::new(false);
 static TALKING: AtomicBool = AtomicBool::new(false);
 static LAST_ESC: AtomicU32 = AtomicU32::new(0);
 
@@ -116,19 +119,30 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 }
 
 /// Install both hooks on their own thread (they need a message loop).
-pub fn start(signals: Signals, events: Sender<HookEvent>) {
+/// Waits until they are in; returns false if Windows refused them.
+pub fn start(signals: Signals, events: Sender<HookEvent>) -> bool {
     let _ = STATE.set(Mutex::new(State { signals, events }));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("hooks".into())
-        .spawn(|| unsafe {
+        .spawn(move || unsafe {
             let module = GetModuleHandleW(PCWSTR::null()).ok();
-            let _k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module.map(|m| m.into()), 0);
-            let _m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module.map(|m| m.into()), 0);
+            let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module.map(|m| m.into()), 0);
+            let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module.map(|m| m.into()), 0);
+            let ok = k.is_ok() && m.is_ok();
+            HOOK_ALIVE.store(ok, Ordering::SeqCst);
+            let _ = ready_tx.send(ok);
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            loop {
+                let r = GetMessageW(&mut msg, None, 0, 0);
+                if r.0 <= 0 {
+                    break;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            HOOK_ALIVE.store(false, Ordering::SeqCst);
         })
         .expect("hook thread");
+    ready_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or(false)
 }

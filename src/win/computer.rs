@@ -65,8 +65,10 @@ impl WinComputer {
     }
 
     fn open(&mut self, name: &str) -> Result<(), String> {
-        match shell::open(name) {
-            Opened::Activated | Opened::Launched => Ok(()),
+        let before = unsafe { GetForegroundWindow() };
+        let r = match shell::open(name) {
+            Opened::Activated => return Ok(()),
+            Opened::Launched => Ok(()),
             Opened::NeedsSearch => {
                 // Start menu search: Win, type, Enter.
                 self.input.press(&["cmd".to_string()])?;
@@ -75,7 +77,19 @@ impl WinComputer {
                 std::thread::sleep(Duration::from_millis(700));
                 self.input.press(&["return".to_string()])
             }
+        };
+        // Give the new window up to 5 s to come to the front, so the next
+        // keystrokes land in it and not in whatever was there before.
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            let now = unsafe { GetForegroundWindow() };
+            if !now.is_invalid() && now != before && !shell::process_name(now).is_some_and(|p| p.eq_ignore_ascii_case("SearchHost.exe") || p.eq_ignore_ascii_case("StartMenuExperienceHost.exe")) {
+                std::thread::sleep(Duration::from_millis(300));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
+        r
     }
 }
 
@@ -103,6 +117,9 @@ impl Computer for WinComputer {
     }
 
     fn execute(&mut self, cmd: &Command, frame: &Frame, _table: Option<&ElementTable>) -> Result<(), String> {
+        if cmd.verb.mutates() && !super::hook::HOOK_ALIVE.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the Esc twice stop is not running, so I won't touch the mouse or keyboard; restart OpenDive".into());
+        }
         match &cmd.verb {
             Verb::Move { x, y } => {
                 let (sx, sy) = Self::pt(frame, *x, *y);

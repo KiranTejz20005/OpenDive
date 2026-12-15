@@ -1,36 +1,34 @@
-# Freefall for Windows
+<p align="center"><img src="assets/icon-180.png" width="96" alt="OpenDive icon"></p>
 
-Talk, it clicks. A Windows version of [Freefall](https://github.com/walidboulanouar/freefall), the voice and screen agent for macOS, rewritten as one small Rust program.
+# OpenDive
 
-Hold **Ctrl+Space**, say what you want ("open Notepad and write a shopping list", "turn on dark mode"), let go. Freefall looks at your screen, plans one command per line, and clicks and types for you. Press **Esc twice** to stop it at any time.
+Talk, it clicks. OpenDive is a voice and screen agent for Windows, in one small Rust program.
 
-- One `freefall.exe`, about 1.4 MB. No Python, no Electron, no web view, no installer.
+Hold **Ctrl+Space**, say what you want ("open Notepad and write a shopping list", "turn on dark mode"), let go. OpenDive looks at your screen, plans one command per line, and clicks and types for you. Press **Esc twice** to stop it at any time.
+
+- One `opendive.exe`, about 1.4 MB. No Python, no Electron, no web view, no installer.
 - Starts in **Dry run**: it draws what it would do on screen and touches nothing.
 - Risky steps (send, delete, pay, passwords, shell commands) ask first.
 - API keys live in Windows Credential Manager, never in a file.
 
-> **Status: early.** It builds cleanly and its logic is unit tested on Linux, but it has not yet been run on a real Windows PC. See [What is untested](#what-is-untested) before you rely on it.
-
-## Credit and license
-
-This is a port of **Freefall** (MIT, Copyright (c) 2026 Freefall contributors), <https://github.com/walidboulanouar/freefall>. The command language, planner prompts, safety rules, modes and overall design come from Freefall. The original `LICENSE` is kept in this repository unchanged.
-
-The Windows key table, extended-key list and Unicode typing follow the Windows port in the [aievolutionpl/Voice-control-agent](https://github.com/aievolutionpl/Voice-control-agent) fork of Freefall (MIT), by way of Freefall's own experimental Rust client in `clients/windows`, which also guided the UI Automation role map and press order.
+A landing page is in [`docs/`](docs/index.html).
 
 ## Quick start
 
-1. Download `freefall.exe` (or build it, below) and put it anywhere.
+1. Download `opendive.exe` (or build it, below) and put it anywhere.
 2. Run it. A tray icon appears and a short welcome explains the keys.
 3. Set a model key from the tray menu (**Set API key…**), or from a terminal:
 
    ```
-   freefall key set openrouter
+   opendive key set openrouter
    ```
 
 4. Hold **Ctrl+Space** and talk, or click the tray icon and type.
 5. When you trust it, switch the tray menu's **Mode** to **Drive**.
 
-No key yet? `freefall demo` runs a dry run with a built-in demo model on a blank fake screen.
+No key yet? `opendive demo` runs a dry run with a built-in demo model on a blank fake screen.
+
+`opendive.exe` is a console program. Started from Explorer or the Start menu it hides its own console and runs in the tray; started from a terminal it prints there.
 
 ## Modes
 
@@ -43,71 +41,81 @@ No key yet? `freefall demo` runs a dry run with a built-in demo model on a blank
 
 **Private mode** (tray menu) captures only the window that was in front when you asked, even when other windows cover it.
 
-**Live mode** (tray menu, or `freefall live`) listens all the time. Say "Freefall, …" when the wake word is on, or just talk. Say "stop" to stop.
+**Live mode** (tray menu, or `opendive live`) listens all the time. Say "OpenDive, …" when the wake word is on, or just talk. Say "stop" to stop.
+
+## Safety
+
+- Every command line passes a safety gate first. Dangerous shell text (`rm -rf`, `Remove-Item -Recurse`, `format`, `shutdown` and the like) is refused, also when it is typed in pieces across several lines.
+- Delete shortcuts (shift+delete, ctrl+delete) ask first, also when the modifier is held in one step and the key pressed in another.
+- Risky words in a request or a click target (send, delete, pay, password, API key, empty the recycle bin), in all their forms, ask first.
+- If the model repeats the same actions twice without success, OpenDive stops before a third identical try.
+- Esc twice stops a run and releases held keys. If that watcher isn't running, OpenDive refuses to send any input.
+- Scroll distances are capped, and run logs have keys and tokens removed.
 
 ## Command line
 
 ```
-freefall                       start the tray app
-freefall run "task"            run one task in the terminal  [--mode drive] [--provider openai:gpt-5-mini] [--fake] [--yes]
-freefall demo                  dry run with the demo model, no key needed
-freefall live                  always-listening mode in the terminal
-freefall mcp                   MCP server on stdio for other agents
-freefall key set VENDOR        store a key in Credential Manager (reads stdin)
-freefall key delete VENDOR
-freefall doctor                settings, keys found, screens, data folder
-freefall bench [N] [--model]   capture and encode timing, and the model's first token
-freefall replay FILE.jsonl     read a saved run and re-check it against today's safety rules
-freefall config                print the settings file
+opendive                       start the tray app
+opendive run "task"            run one task in the terminal  [--mode drive] [--provider openai:gpt-5-mini] [--fake] [--yes]
+opendive demo                  dry run with the demo model, no key needed
+opendive live                  always-listening mode in the terminal
+opendive mcp                   MCP server on stdio for other agents
+opendive key set VENDOR        store a key in Credential Manager (reads stdin)
+opendive key delete VENDOR
+opendive doctor                settings, keys found, screens, data folder
+opendive bench [N] [--model]   capture and encode timing, and the model's first token
+opendive replay FILE.jsonl     read a saved run and re-check it against today's safety rules
+opendive config                print the settings file
 ```
 
-Settings are in `%APPDATA%\Freefall\config.json`, run logs (with keys redacted) in `%APPDATA%\Freefall\runs`.
+Settings are in `%APPDATA%\OpenDive\config.json` (set `OPENDIVE_HOME` to use another folder), run logs in `%APPDATA%\OpenDive\runs`. A settings file that can't be read is moved aside to `config.json.bad`, not lost.
 
 ### Providers
 
 `provider` is `vendor:model`:
 
 - `openai:…` (Responses API), `anthropic:…`, `gemini:…`, `openrouter:…`
-- Local or self-hosted, OpenAI-compatible: `ollama:…`, `lmstudio:…`, `vllm:…`, `openai-compatible:…` (set `base_urls`)
+- Local or self-hosted, OpenAI-compatible: `ollama:…`, `lmstudio:…`, `vllm:…`, `openai-compatible:…` (set `base_urls`, or `OPENDIVE_<VENDOR>_BASE_URL`)
+- `fake:demo`, and `fake:script:FILE`, which plays model replies from a file (turns separated by lines of `---`), for tests and demos.
 
-Keys are read from Credential Manager (`Freefall/<vendor>`), or from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`.
+Keys are read from Credential Manager (`OpenDive/<vendor>`), or from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`.
 
-Speech to text uses `stt` (default `openai:gpt-4o-mini-transcribe`, or `gemini:…`). Spoken replies use the built-in Windows voice, offline.
+Speech to text uses `stt` (default `openai:gpt-4o-mini-transcribe`, or `gemini:…`). Noise tags like `[music]` are removed, and quoted dictation after "type" is kept as said. Spoken replies use the built-in Windows voice, offline.
 
 ### MCP server
 
-`freefall mcp` gives other agents six tools: `freefall_observe`, `freefall_elements`, `freefall_act`, `freefall_run_task`, `freefall_task_status`, `freefall_stop`. It runs in dry run unless you start it with `FREEFALL_MCP_ALLOW_DRIVE=1`. Every command still goes through the safety gate.
+`opendive mcp` gives other agents six tools: `opendive_observe`, `opendive_elements`, `opendive_act`, `opendive_run_task`, `opendive_task_status`, `opendive_stop`. It runs in dry run unless you start it with `OPENDIVE_MCP_ALLOW_DRIVE=1`. Every command still goes through the safety gate.
 
 ## What leaves your computer
 
 - Screenshots of the screen under the pointer (or of one window in private mode), scaled to 1280 px, and your request, go to the model service you choose. Nothing goes anywhere else.
 - Your voice goes to the speech-to-text service you choose, only while you hold Ctrl+Space or while live mode is on. Audio is never saved.
-- Freefall's own overlay is excluded from its screenshots.
+- OpenDive's own overlay is excluded from its screenshots.
 - Use a local model (`ollama:…`) to keep screenshots on your machine.
 
-## How it maps to the Mac app
+## How it is built
 
-| Freefall (macOS) | Freefall for Windows |
+| Part | Windows API |
 |---|---|
-| Swift menu-bar app + Python brain | One Rust binary: tray app, brain and CLI |
-| ScreenCaptureKit | GDI `BitBlt`; `PrintWindow` for private mode |
-| CGEvent | `SendInput`, tagged so its own input is never mistaken for yours |
-| Accessibility (AX) elements | UI Automation (`#N` elements) |
-| Fn / hotkey push to talk | Ctrl+Space via a low-level keyboard hook |
-| Esc twice | Esc twice via the same hook |
-| Keychain | Windows Credential Manager |
-| AVSpeechSynthesizer | SAPI (`SpVoice`) |
-| Overlay window | Layered, click-through, capture-excluded window |
+| Screen | GDI `BitBlt`; `PrintWindow` for private mode |
+| Input | `SendInput`, tagged so its own input is never mistaken for yours |
+| App elements | UI Automation (`#N` elements) |
+| Push to talk, Esc twice | A low-level keyboard hook |
+| Microphone | `waveIn`, 16 kHz mono |
+| Keys | Windows Credential Manager |
+| Spoken replies | SAPI (`SpVoice`) |
+| Tray, overlay, boxes | Plain Win32: layered, click-through, capture-excluded overlay |
 
-## Why these crates
+### Why these crates
 
 Small and boring on purpose:
 
-- **`windows`** (Microsoft's official bindings): Win32 for capture, input, UI Automation, audio, speech, tray and Credential Manager. No GUI framework: the tray menu, overlay and text box are plain Win32, which is what keeps the binary small and memory low.
+- **`windows`** (Microsoft's official bindings): Win32 for capture, input, UI Automation, audio, speech, tray and Credential Manager. No GUI framework, which keeps the binary small and memory low.
 - **`ureq`** with **`native-tls`**: blocking HTTP with streaming. No async runtime, and TLS comes from Windows itself (SChannel), so no TLS stack is compiled in.
 - **`serde_json`**: the protocol and settings.
 - **`regex-lite`**: the command grammar and safety rules, without Unicode tables.
 - **`jpeg-encoder`**: a pure-Rust JPEG encoder with no dependencies.
+- **`embed-resource`** (build time only): puts the icon into the exe.
 - Threads and channels from the standard library instead of an async runtime.
 
 Release builds use `opt-level = "s"`, LTO, one codegen unit, `panic = "abort"` and stripped symbols.
@@ -120,7 +128,7 @@ On Windows with Rust 1.85 or newer:
 cargo build --release
 ```
 
-Cross-compiling from Linux (how the release `.exe` was made):
+Cross-compiling from Linux:
 
 ```
 rustup target add x86_64-pc-windows-gnu
@@ -128,28 +136,25 @@ sudo apt-get install mingw-w64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-Tests run on any OS, because the brain, grammar, safety rules, image code, providers, MCP server, replay and bench are platform-free and use a fake screen:
+The icon is drawn by `assets/make_icon.py` (Pillow).
 
-```
-cargo test
-```
+## Tests
+
+- `cargo test` runs on any OS: the brain, grammar, safety rules, image code, MCP server, replay and bench use a fake screen, and every model provider and speech-to-text client is tested against a local stand-in server.
+- `tests/e2e.ps1` runs the real `opendive.exe` on a Windows desktop in CI with a scripted model: it opens Notepad and types into it in Drive mode and reads the text back through UI Automation, checks that dangerous shell text is refused and not typed, takes real screenshots through `bench` and MCP, replays the saved run, and starts the tray app.
 
 ## What is untested
 
-Everything below compiles for Windows but has **not yet been run on a real Windows PC**:
+These need a real Windows PC and are not covered by CI:
 
-- Screen capture on high-DPI and multi-monitor setups, and `PrintWindow` in private mode.
-- Clicking, typing (including non-English text) and key combos through `SendInput`.
-- UI Automation element lists and pressing `#N` elements in real apps.
-- The Ctrl+Space and Esc-twice keyboard hook, and the microphone recorder.
-- The tray menu, overlay drawing (and its exclusion from screenshots, which needs Windows 10 2004 or later), the text box and confirmation boxes.
-- Credential Manager storage and SAPI speech.
-- Live calls to each model provider and speech-to-text service (they are tested against recorded responses only).
+- Live calls to each model and speech-to-text service with real keys (CI uses a scripted model and local stand-in servers).
+- The microphone, push to talk and live mode, and SAPI speech.
+- High-DPI and multi-monitor capture, and private mode.
+- Typing non-English text, and pressing `#N` elements in a wide range of apps.
+- Credential Manager storage, the tray menu clicks and the confirmation boxes.
 
-Not ported from the Mac app yet:
+Not built yet: realtime voice backends (live mode uses a voice detector plus speech to text), a separate pointer model (`point "…"` is refused; the planner uses coordinates or `#N` elements), and MCP over HTTP (stdio only).
 
-- Realtime voice backends (OpenAI Realtime, Gemini Live). Live mode here uses a voice detector plus speech to text.
-- The separate pointer model (`point "…"` is refused; the planner uses coordinates or `#N` elements instead).
-- MCP over HTTP (stdio only).
+## License
 
-Bug reports from real Windows machines are the most useful thing right now.
+MIT. See [LICENSE](LICENSE).

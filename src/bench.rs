@@ -17,6 +17,8 @@ pub struct Bench {
     pub first_token_ms: Option<f64>,
     pub total_ms: Option<f64>,
     pub error: Option<String>,
+    /// Screenshots that failed, with why.
+    pub failed: Vec<String>,
 }
 
 fn median(v: &[f64]) -> f64 {
@@ -42,6 +44,9 @@ impl Bench {
         if let Some(t) = self.first_token_ms {
             out.push(format!("model first token: {t:.0} ms, whole reply {:.0} ms", self.total_ms.unwrap_or(0.0)));
         }
+        if !self.failed.is_empty() {
+            out.push(format!("failed screenshots: {} ({})", self.failed.len(), self.failed.join("; ")));
+        }
         if let Some(e) = &self.error {
             out.push(format!("model call failed: {e}"));
         }
@@ -52,15 +57,23 @@ impl Bench {
 pub fn run(cfg: &Config, computer: &mut dyn Computer, frames: usize, provider: Option<&dyn Provider>) -> Result<Bench, String> {
     let mut b = Bench::default();
     let mut last = None;
-    for _ in 0..frames.max(1) {
+    for i in 0..frames.max(1) {
         let t = Instant::now();
-        let f = computer.frame(cfg.max_edge, cfg.jpeg_quality)?;
-        b.capture_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-        b.size = (f.width, f.height);
-        b.jpeg_kb = f.jpeg.len() as f64 / 1024.0;
-        last = Some(f);
+        match computer.frame(cfg.max_edge, cfg.jpeg_quality) {
+            Ok(f) if !f.jpeg.is_empty() => {
+                b.capture_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                b.size = (f.width, f.height);
+                b.jpeg_kb = f.jpeg.len() as f64 / 1024.0;
+                last = Some(f);
+            }
+            Ok(_) => b.failed.push(format!("sample {}: empty JPEG", i + 1)),
+            Err(e) => b.failed.push(format!("sample {}: {e}", i + 1)),
+        }
     }
     b.frames = b.capture_ms.len();
+    if b.frames == 0 {
+        return Err(format!("every screenshot failed: {}", b.failed.join("; ")));
+    }
     if let (Some(p), Some(f)) = (provider, last) {
         let msgs = vec![
             Message::system("Reply with one short sentence describing the screenshot."),

@@ -124,7 +124,9 @@ fn run_task(mut cfg: Config, args: &[String]) -> i32 {
     #[cfg(windows)]
     if !fake {
         let (tx, _rx) = std::sync::mpsc::channel();
-        opendive::win::hook::start(signals.clone(), tx);
+        if !opendive::win::hook::start(signals.clone(), tx) {
+            eprintln!("warning: Windows refused the keyboard hook, so Esc twice can't stop this run and no input will be sent");
+        }
         opendive::win::hook::AGENT_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
         std::mem::forget(_rx);
     }
@@ -220,6 +222,14 @@ fn key(args: &[String]) -> i32 {
 fn mcp(cfg: Config) -> i32 {
     let make: MakeComputer = Arc::new(|c: &Config| make_computer(c, !cfg!(windows)));
     let mut server = Server::new(cfg, make, Arc::new(StderrUi));
+    #[cfg(windows)]
+    if std::env::var("OPENDIVE_MCP_ALLOW_DRIVE").as_deref() == Ok("1") {
+        // Driving: Esc twice must be able to stop a task.
+        let (tx, rx) = std::sync::mpsc::channel();
+        opendive::win::hook::start(server.signals(), tx);
+        opendive::win::hook::AGENT_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::mem::forget(rx);
+    }
     let stdin = std::io::stdin();
     server.serve(stdin.lock(), std::io::stdout());
     0
@@ -267,6 +277,9 @@ fn replay(args: &[String]) -> i32 {
     let r = opendive::replay::replay(&s);
     for l in &r.lines {
         println!("{l}");
+    }
+    if r.bad > 0 {
+        println!("\n{} line(s) could not be read.", r.bad);
     }
     if r.changed.is_empty() {
         println!("\nToday's safety rules agree with this run.");

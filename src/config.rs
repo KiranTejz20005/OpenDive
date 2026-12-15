@@ -201,8 +201,27 @@ pub fn redact(text: &str) -> String {
             out = out.replace(k.as_str(), "[key]");
         }
     }
-    let re = regex_lite::Regex::new(r"(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|Bearer\s+[A-Za-z0-9._\-]{12,})").unwrap();
-    re.replace_all(&out, "[key]").to_string()
+    static RULES: OnceLock<Vec<(regex_lite::Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let r = |p: &str| regex_lite::Regex::new(p).unwrap();
+        vec![
+            // Authorization headers, whatever the scheme (or none).
+            (r(r#"(?i)\b((?:proxy[_-])?authorization["']?\s*[:=]\s*["']?)((?:bearer|basic|token|digest|apikey)\s+)?[^\s"',;]{6,}"#), "${1}${2}[key]"),
+            // key: value and key=value secrets in JSON, headers and logs.
+            (
+                r(r#"(?i)\b((?:x[_-]goog[_-]api[_-]key|x[_-]api[_-]key|x[_-]auth[_-]token|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?secret)["']?\s*[:=]\s*["']?)[^\s"',;&]{6,}"#),
+                "${1}[key]",
+            ),
+            // Secrets in URL parameters.
+            (r(r#"(?i)([?&](?:key|api[_-]?key|apikey|token|access[_-]?token|secret)=)[^&\s"'#]{6,}"#), "${1}[key]"),
+            // Key-shaped tokens anywhere.
+            (r(r"(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|Bearer\s+[A-Za-z0-9._\-]{12,})"), "[key]"),
+        ]
+    });
+    for (re, with) in rules {
+        out = re.replace_all(&out, *with).to_string();
+    }
+    out
 }
 
 impl Config {
@@ -324,7 +343,12 @@ mod tests {
     fn redacts_keys() {
         remember_key("supersecretvalue123");
         assert_eq!(redact("bad key supersecretvalue123"), "bad key [key]");
-        assert_eq!(redact("Authorization: Bearer abcdefghijklmnop"), "Authorization: [key]");
+        assert_eq!(redact("Authorization: Bearer abcdefghijklmnop"), "Authorization: Bearer [key]");
         assert_eq!(redact("sk-proj-abcdefghijklmnop1234"), "[key]");
+        assert_eq!(redact("authorization: Token abc123def456"), "authorization: Token [key]");
+        assert_eq!(redact(r#"{"x-api-key": "ant-0123456789", "model": "m"}"#), r#"{"x-api-key": "[key]", "model": "m"}"#);
+        assert_eq!(redact("GET /v1/models?key=zzzz1111yyyy&alt=sse"), "GET /v1/models?key=[key]&alt=sse");
+        assert_eq!(redact("client_secret=hunter2hunter2 at 10:20:30"), "client_secret=[key] at 10:20:30");
+        assert_eq!(redact("turn 3 at 2026-12-15T10:20:30Z: key press"), "turn 3 at 2026-12-15T10:20:30Z: key press");
     }
 }

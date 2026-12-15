@@ -130,6 +130,25 @@ pub enum Verb {
 }
 
 impl Verb {
+    /// Whether the command sends input or launches something.
+    pub fn mutates(&self) -> bool {
+        matches!(
+            self,
+            Verb::Move { .. }
+                | Verb::Click { .. }
+                | Verb::Double { .. }
+                | Verb::Drag { .. }
+                | Verb::Scroll { .. }
+                | Verb::Type { .. }
+                | Verb::Press { .. }
+                | Verb::Hold(_)
+                | Verb::Open { .. }
+                | Verb::ElPress { .. }
+                | Verb::ElType { .. }
+                | Verb::ElFocus { .. }
+        )
+    }
+
     /// The internal verb name, as the Python brain names it.
     pub fn name(&self) -> &'static str {
         match self {

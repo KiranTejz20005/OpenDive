@@ -75,6 +75,7 @@ Write-Host $out
 Shot "after-notepad"
 $text = NotepadText
 Write-Host "Notepad says: [$text]"
+Get-Process notepad -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "notepad pid $($_.Id) window '$($_.MainWindowTitle)'" }
 Check "drive task exit code" ($LASTEXITCODE -eq 0) $out
 Check "notepad opened" ($null -ne $text) ""
 Check "text typed into notepad" ($text -like "*Hello from OpenDive e2e*") "got [$text]"
@@ -130,9 +131,23 @@ Start-Sleep -Seconds 5
 Shot "tray"
 Check "tray app stays running" (-not $p.HasExited) "exit code $($p.ExitCode)"
 Add-Type @'
-using System; using System.Runtime.InteropServices;
-public static class W { [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t); }
+using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
+public static class W {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    public static List<string> ClassesOf(uint pid) {
+        var r = new List<string>();
+        EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid) { var sb = new StringBuilder(256); GetClassName(h, sb, 256); r.Add(sb.ToString()); } return true; }, IntPtr.Zero);
+        return r;
+    }
+}
 '@
+Write-Host "Windows of the tray app: $([W]::ClassesOf([uint32]$p.Id) -join ', ')"
+$applog = Join-Path $env:OPENDIVE_HOME "opendive.log"
+if (Test-Path $applog) { Write-Host "App log:"; Get-Content $applog | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" } }
 Check "tray window exists" ([W]::FindWindow("OpenDiveTray", $null) -ne [IntPtr]::Zero) ""
 Check "overlay window exists" ([W]::FindWindow("OpenDiveOverlay", $null) -ne [IntPtr]::Zero) ""
 if (-not $p.HasExited) {

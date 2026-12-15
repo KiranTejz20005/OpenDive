@@ -266,7 +266,7 @@ pub fn run(cfg: Config) -> i32 {
             }
         }
     });
-    hook::start(signals.clone(), hook_tx);
+    let hook_ok = hook::start(signals.clone(), hook_tx);
 
     let ui = Arc::new(AppUi::new(cfg.speak));
     let mut app = App { cfg, ui, signals, events: tx, busy: false, mic: None, mic_rx: None, live: None };
@@ -275,6 +275,9 @@ pub fn run(cfg: Config) -> i32 {
         std::thread::sleep(Duration::from_millis(300));
         app.onboard();
         app.ui.print("OpenDive is ready. Ctrl+Space to talk.");
+        if !hook_ok {
+            app.ui.print("Windows refused the keyboard hook: Ctrl+Space and Esc twice won't work, and I won't act. Restart OpenDive.");
+        }
         for ev in rx {
             match ev {
                 Event::Request(t) => {

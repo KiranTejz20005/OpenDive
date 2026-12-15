@@ -162,7 +162,7 @@ impl Stt for OpenAiStt {
         }
         let text = post_bytes(&format!("{}/audio/transcriptions", self.base), &headers, &body).map_err(|e| format!("speech to text: {e}"))?;
         let v: Value = serde_json::from_str(&text).map_err(|_| "speech to text: bad reply".to_string())?;
-        Ok(v["text"].as_str().unwrap_or("").trim().to_string())
+        Ok(clean_transcript(v["text"].as_str().unwrap_or("")))
     }
 }
 
@@ -193,8 +193,52 @@ impl Stt for GeminiStt {
                 out.push_str(t);
             }
         }
-        Ok(out.trim().to_string())
+        Ok(clean_transcript(&out))
     }
+}
+
+/// Noise a recognizer writes for sounds: [music], (laughs), *cough*, ♪.
+const NOISE: &str = r"\[[^\]]*\]|\([^)]*\)|（[^）]*）|［[^］]*］|【[^】]*】|\*[^*]*\*|[♪♫]+";
+
+fn strip_noise(text: &str) -> String {
+    let re = regex_lite::Regex::new(NOISE).unwrap();
+    re.replace_all(text, " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Clean a transcript before it runs: drop noise tags and extra spaces, but
+/// keep a quoted dictation after "type" as said (`type "Call (212) 555-0147"`)
+/// when it ends the request.
+pub fn clean_transcript(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let pairs = [('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')];
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("type").map(|i| i + from) {
+        from = i + 4;
+        let word_start = i == 0 || !lower[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric());
+        let after = &text[i + 4..];
+        let open_at = after.len() - after.trim_start().len();
+        if !word_start || open_at == 0 {
+            continue;
+        }
+        let Some(open) = after[open_at..].chars().next() else { continue };
+        let Some(&(_, close)) = pairs.iter().find(|(o, _)| *o == open) else { continue };
+        let body_start = i + 4 + open_at + open.len_utf8();
+        // The first closing quote after which only noise, punctuation and "please" remain.
+        for (j, c) in text[body_start..].char_indices() {
+            if c != close {
+                continue;
+            }
+            let end = body_start + j + c.len_utf8();
+            let rest = strip_noise(&text[end..]).to_lowercase();
+            let rest: String = rest.replace("please", " ").chars().filter(|c| !matches!(c, '.' | ',' | '!' | '?') && !c.is_whitespace()).collect();
+            if rest.is_empty() {
+                let head = strip_noise(&text[..i]);
+                let quoted = &text[i + 4 + open_at..end];
+                return if head.is_empty() { format!("type {quoted}") } else { format!("{head} type {quoted}") };
+            }
+        }
+    }
+    strip_noise(text)
 }
 
 pub struct FakeStt(pub String);
@@ -218,6 +262,22 @@ pub fn get_stt(spec: &str, cfg: &Config) -> Result<Box<dyn Stt>, String> {
             base: cfg.base_url("gemini")?,
         })),
         _ => Ok(Box::new(OpenAiStt { key: cfg.api_key(&vendor), base: cfg.base_url(&vendor)?, vendor, model })),
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::clean_transcript;
+
+    #[test]
+    fn cleans_noise_and_keeps_dictation() {
+        assert_eq!(clean_transcript("  [music] open notepad (coughs) ♪ "), "open notepad");
+        assert_eq!(clean_transcript("*laughs* scroll   down 【noise】"), "scroll down");
+        assert_eq!(clean_transcript("[silence] type \"Call (212) 555-0147\" [music]."), "type \"Call (212) 555-0147\"");
+        assert_eq!(clean_transcript("type “it's [really] fine” please"), "type “it's [really] fine”");
+        // Not at the end of the request: cleaned like the rest.
+        assert_eq!(clean_transcript("type \"a (b)\" and press enter"), "type \"a \" and press enter");
+        assert_eq!(clean_transcript("prototype \"x (y)\""), "prototype \"x \"");
     }
 }
 

@@ -80,6 +80,11 @@ impl Server {
         Server { cfg, make, ui, allow_drive, jobs: Arc::default(), signals: Signals::default(), next: 1 }
     }
 
+    /// The stop flags shared with running tasks (for the Esc twice hook).
+    pub fn signals(&self) -> Signals {
+        self.signals.clone()
+    }
+
     /// The mode a request gets: anything that acts needs the user's consent.
     fn mode(&self, asked: Option<&str>) -> Mode {
         let m = asked.and_then(Mode::parse).unwrap_or(Mode::DryRun);

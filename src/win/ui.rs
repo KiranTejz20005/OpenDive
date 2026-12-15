@@ -319,6 +319,14 @@ fn create_overlay() {
 
 // ---------- tray ----------
 
+/// Append a line to the app log (for problems with no window to show them in).
+fn log_line(line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::data_dir().join("opendive.log")) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// The OpenDive icon from the exe's resources (id 1), at the tray's size.
 fn app_icon() -> HICON {
     unsafe {
@@ -437,12 +445,18 @@ pub fn run_ui(events: Sender<TrayCmd>) {
     unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();
         let title = wide("OpenDive");
-        let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(inst.into()), None) else {
-            return;
+        let h = match CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(inst.into()), None) {
+            Ok(h) => h,
+            Err(e) => {
+                log_line(&format!("tray window failed: {e}"));
+                return;
+            }
         };
         TRAY_HWND.store(h.0 as isize, Ordering::SeqCst);
         let nid = icon_data(h);
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            log_line("tray icon was refused by the shell");
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);

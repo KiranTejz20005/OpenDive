@@ -9,6 +9,8 @@ use crate::safety::{Action, SafetyGate};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Replay {
+    /// Lines that are not readable log entries.
+    pub bad: usize,
     pub lines: Vec<String>,
     /// Commands whose safety verdict would differ today.
     pub changed: Vec<String>,
@@ -24,10 +26,19 @@ pub fn replay(jsonl: &str) -> Replay {
     let mut out = Replay::default();
     let mut size: (Option<i64>, Option<i64>) = (None, None);
     let mut space = Space::Pixels;
-    for raw in jsonl.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(v) = serde_json::from_str::<Value>(raw) else {
-            out.lines.push(format!("? unreadable line: {}", short(raw, 60)));
-            continue;
+    for (n, raw) in jsonl.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let v = match serde_json::from_str::<Value>(raw) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                out.lines.push(format!("? line {}: not a log entry: {}", n + 1, short(raw, 60)));
+                out.bad += 1;
+                continue;
+            }
+            Err(e) => {
+                out.lines.push(format!("? line {}: unreadable ({e}): {}", n + 1, short(raw, 60)));
+                out.bad += 1;
+                continue;
+            }
         };
         let t = v["t"].as_f64().unwrap_or(0.0);
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
@@ -99,6 +110,14 @@ mod tests {
         assert!(r.lines[2].contains("first token 420 ms"));
         assert!(r.lines[4].contains("done"));
         assert!(r.changed.is_empty());
+    }
+
+    #[test]
+    fn names_bad_lines() {
+        let r = replay("{\"kind\":\"turn\",\"turn\":1,\"frame\":[10,10]}\n\nnot json\n[1,2]\n");
+        assert_eq!(r.bad, 2);
+        assert!(r.lines[1].starts_with("? line 3: unreadable"), "{:?}", r.lines);
+        assert!(r.lines[2].starts_with("? line 4: not a log entry"), "{:?}", r.lines);
     }
 
     #[test]

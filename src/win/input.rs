@@ -23,6 +23,9 @@ fn send(inputs: &[INPUT]) -> Result<(), String> {
     if n as usize == inputs.len() { Ok(()) } else { Err("input was blocked (another app may be elevated: run OpenDive as administrator to control it)".into()) }
 }
 
+/// Largest scroll in wheel units (a hundred notches of 120).
+pub const MAX_SCROLL: i32 = 12_000;
+
 fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
@@ -128,11 +131,18 @@ impl Input {
     pub fn scroll(&self, x: i32, y: i32, dx: i32, dy: i32) -> Result<(), String> {
         self.move_to(x, y)?;
         sleep(Duration::from_millis(10));
-        if dy != 0 {
-            send(&[mouse(MOUSEEVENTF_WHEEL, -dy)])?;
-        }
-        if dx != 0 {
-            send(&[mouse(MOUSEEVENTF_HWHEEL, dx)])?;
+        // One wheel event carries at most 1200 (ten notches); the whole
+        // scroll is capped at a hundred notches so a wild number can't overflow.
+        for (flags, d) in [(MOUSEEVENTF_WHEEL, -dy), (MOUSEEVENTF_HWHEEL, dx)] {
+            let mut left = d.clamp(-MAX_SCROLL, MAX_SCROLL);
+            while left != 0 {
+                let step = left.clamp(-1200, 1200);
+                send(&[mouse(flags, step)])?;
+                left -= step;
+                if left != 0 {
+                    sleep(Duration::from_millis(15));
+                }
+            }
         }
         Ok(())
     }

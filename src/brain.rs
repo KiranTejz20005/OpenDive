@@ -168,6 +168,16 @@ struct Turn {
 
 const MAX_LINES_PER_TURN: u32 = 12;
 
+/// Record a command that changes the screen (for the repeat guard).
+fn note_action(p: &Parsed, actions: &mut Vec<(&'static str, String)>) {
+    if let Parsed::Cmd(c) = p {
+        let v = c.verb.name();
+        if !matches!(v, "wait" | "say" | "note" | "task" | "done" | "inspect" | "point" | "point_at" | "el_point" | "circle" | "arrow" | "highlight" | "clear") {
+            actions.push((v, c.raw.clone()));
+        }
+    }
+}
+
 impl<'a> Agent<'a> {
     pub fn new(cfg: Config, provider: Arc<dyn Provider>, decider: Option<Arc<dyn Decider>>, computer: &'a mut dyn Computer, ui: Arc<dyn Ui>, signals: Signals) -> Self {
         let log_dir = if cfg.log_runs { Some(crate::config::data_dir().join("runs")) } else { None };
@@ -302,6 +312,10 @@ impl<'a> Agent<'a> {
         let mut result = RunResult::new("max_turns");
         let mut zoom: Option<Frame> = None;
         let mut turn_no = 0;
+        // Repeat guard: after two turns with the same actions, a third
+        // identical reply is held and not run.
+        let mut previous: Vec<(&'static str, String)> = Vec::new();
+        let mut guard: Vec<(&'static str, String)> = Vec::new();
         while turn_no < self.cfg.max_turns {
             if self.signals.stopped() {
                 result.status = "stopped".into();
@@ -366,15 +380,42 @@ impl<'a> Agent<'a> {
             let mut parser = LineParser::new(Some(frame.width as i64), Some(frame.height as i64), space, table.as_ref());
             let mut reply = String::new();
             let provider = self.provider.clone();
+            let mut actions: Vec<(&'static str, String)> = Vec::new();
+            let mut held_back: Vec<Parsed> = Vec::new();
+            let holding = !guard.is_empty();
             let stream = provider.stream(&messages, &images, self.cfg.max_tokens, &mut |chunk| {
                 reply.push_str(chunk);
                 for p in parser.feed(chunk) {
-                    self.handle(p, &frame, table.as_ref(), &mut gate, &mut turn, &mut feedback, &mut confirmed, task);
+                    note_action(&p, &mut actions);
+                    if holding {
+                        held_back.push(p);
+                    } else {
+                        self.handle(p, &frame, table.as_ref(), &mut gate, &mut turn, &mut feedback, &mut confirmed, task);
+                    }
                 }
                 !(turn.stop_stream || self.signals.stopped())
             });
             if stream.is_ok() && !turn.stop_stream {
                 for p in parser.flush() {
+                    note_action(&p, &mut actions);
+                    if holding {
+                        held_back.push(p);
+                    } else {
+                        self.handle(p, &frame, table.as_ref(), &mut gate, &mut turn, &mut feedback, &mut confirmed, task);
+                    }
+                }
+            }
+            if holding && stream.is_ok() && !self.signals.stopped() {
+                if actions == guard {
+                    let lines: Vec<String> = actions.iter().map(|(v, l)| if matches!(*v, "type" | "el_type") { "type [text]".to_string() } else { l.clone() }).collect();
+                    let mut l = lines.join("; ");
+                    l.truncate(l.char_indices().nth(300).map(|(i, _)| i).unwrap_or(l.len()));
+                    result.status = "stuck".into();
+                    result.error = Some(format!("Stopped before a third identical attempt: {l}"));
+                    self.log.log("stuck", json!({"turn": turn_no}));
+                    break;
+                }
+                for p in held_back {
                     self.handle(p, &frame, table.as_ref(), &mut gate, &mut turn, &mut feedback, &mut confirmed, task);
                 }
             }
@@ -396,6 +437,16 @@ impl<'a> Agent<'a> {
                 feedback.push("Your last reply had no valid command lines. Reply with commands only.".into());
             }
             zoom = turn.inspected.take();
+            if guide {
+                previous.clear();
+                guard.clear();
+            } else if !actions.is_empty() && actions == previous {
+                guard = actions;
+                feedback.push("You tried the same actions twice. Try a different approach or say what is blocking you.".into());
+            } else {
+                previous = actions;
+                guard.clear();
+            }
             if guide && turn.showed && (turn.done.is_some() || zoom.is_none()) {
                 result.status = "done".into();
                 result.summary = turn.done.clone().unwrap_or_else(|| turn.said.join(" "));
@@ -615,7 +666,8 @@ impl<'a> Agent<'a> {
                 }
                 confirmed.push(written);
                 if let Verb::Open { .. } = cmd.verb {
-                    // Opening an app changes the screen a lot: replan from it.
+                    // Opening an app changes the screen a lot: replan from it
+                    // (the computer waits for the new window to come up).
                     turn.stop_stream = true;
                 }
             }
@@ -672,6 +724,31 @@ mod tests {
         assert!(second.contains("Confirmed commands: click 100 100; type \"hello\""), "{second}");
         drop(a);
         assert_eq!(c.log, vec!["click 100 100", "type \"hello\"", "press ctrl+s"]);
+    }
+
+    #[test]
+    fn stops_before_a_third_identical_attempt() {
+        let mut c = FakeComputer::default();
+        let same = "click 100 100\ntype \"secret words\"\nwait 200\n";
+        let (mut a, fake, _) = agent(&mut c, Mode::Drive, &[same, same, same, "done \"x\"\n"], false);
+        let r = a.run("log in");
+        assert_eq!(r.status, "stuck");
+        let e = r.error.unwrap();
+        assert!(e.contains("third identical attempt") && e.contains("click 100 100") && !e.contains("secret"), "{e}");
+        assert!(fake.calls()[2][1].content.contains("You tried the same actions twice"));
+        drop(a);
+        assert_eq!(c.log.len(), 4, "the third attempt must not run: {:?}", c.log);
+    }
+
+    #[test]
+    fn a_changed_third_attempt_runs() {
+        let mut c = FakeComputer::default();
+        let same = "click 100 100\n";
+        let (mut a, _, _) = agent(&mut c, Mode::Drive, &[same, same, "click 100 100\npress enter\n", "done \"ok\"\n"], false);
+        let r = a.run("submit");
+        assert_eq!(r.status, "done");
+        drop(a);
+        assert_eq!(c.log, vec!["click 100 100", "click 100 100", "click 100 100", "press enter"]);
     }
 
     #[test]

@@ -2,6 +2,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 jobs:
   windows:
     runs-on: windows-latest
@@ -9,10 +10,19 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test
       - run: cargo build --release
+      - name: End-to-end on the Windows desktop
+        shell: pwsh
+        run: ./tests/e2e.ps1 -Exe target/release/opendive.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: freefall-exe
-          path: target/release/freefall.exe
+          name: opendive-exe
+          path: target/release/opendive.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-screenshots
+          path: ${{ runner.temp }}/opendive-e2e/*.png
+          if-no-files-found: ignore
   linux:
     runs-on: ubuntu-latest
     steps:

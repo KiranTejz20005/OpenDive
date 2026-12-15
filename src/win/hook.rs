@@ -1,10 +1,10 @@
 //! Low-level keyboard and mouse hooks:
 //! - Esc pressed twice within 600 ms stops the running task (the kill switch).
 //! - The person's own key presses and clicks while a task runs interrupt it,
-//!   so Freefall never fights them for the keyboard.
+//!   so OpenDive never fights them for the keyboard.
 //! - Holding Ctrl+Space is push to talk (the Space is swallowed).
 //!
-//! Freefall's own injected input carries `input::TAG` and is ignored.
+//! OpenDive's own injected input carries `input::TAG` and is ignored.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;

@@ -8,7 +8,7 @@
 //! - `fake:demo` a scripted model for the demo and tests (no key, no network)
 //!
 //! Every adapter streams text deltas as they arrive so the brain can run each
-//! command line the moment it is complete. Ported from Freefall's providers (MIT).
+//! command line the moment it is complete.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -114,6 +114,8 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             model,
             vendor,
         }),
+        // fake:script:PATH plays turns from a file, separated by lines of "---".
+        "fake" if model.starts_with("script:") => Box::new(Fake::from_file(&model["script:".len()..])?),
         "fake" => Box::new(Fake::demo()),
         _ => {
             return Err(format!(
@@ -453,7 +455,7 @@ impl Provider for Compatible {
             return Err("no OpenRouter API key: add it in Settings or set OPENROUTER_API_KEY".into());
         }
         if self.vendor == "openrouter" {
-            headers.push(("X-Title", "Freefall for Windows".to_string()));
+            headers.push(("X-Title", "OpenDive for Windows".to_string()));
         }
         let mut clock = Clock::new();
         let mut r = post_json_stream(&format!("{}/chat/completions", self.base), &headers, &Self::payload(&self.model, messages, images, max_tokens))
@@ -505,6 +507,28 @@ impl Fake {
     pub fn scripted(replies: &[&str]) -> Self {
         Fake { script: Some(replies.iter().map(|s| s.to_string()).collect()), calls: Mutex::new(Vec::new()), space: Space::Pixels }
     }
+    /// One planner reply per turn; turns are separated by a line of `---`.
+    /// A UTF-8 byte-order mark (Windows PowerShell's `Set-Content`) is ignored
+    /// (upstream #305).
+    pub fn from_file(path: &str) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("fake script {path}: {e}"))?;
+        Ok(Self::from_script_text(&text))
+    }
+    pub fn from_script_text(text: &str) -> Self {
+        let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+        let mut turns = vec![String::new()];
+        for line in text.lines() {
+            if line.trim() == "---" {
+                turns.push(String::new());
+            } else {
+                let t = turns.last_mut().unwrap();
+                t.push_str(line);
+                t.push('\n');
+            }
+        }
+        let turns: Vec<String> = turns.into_iter().filter(|t| !t.trim().is_empty()).collect();
+        Fake { script: Some(turns), calls: Mutex::new(Vec::new()), space: Space::Pixels }
+    }
     pub fn with_space(mut self, s: Space) -> Self {
         self.space = s;
         self
@@ -530,7 +554,7 @@ impl Fake {
             return "done \"Demo finished: that is how a plan looks. Pick a real model in Settings to do real work.\"\n".into();
         }
         format!(
-            "say \"This is a dry run. Watch where I would act.\"\nmove {} {}\nclick {} {}\ntype \"Hello from Freefall\"\npress ctrl+a\nwait 300\n",
+            "say \"This is a dry run. Watch where I would act.\"\nmove {} {}\nclick {} {}\ntype \"Hello from OpenDive\"\npress ctrl+a\nwait 300\n",
             w / 4,
             h / 4,
             w / 2,
@@ -609,6 +633,24 @@ mod tests {
         assert!(get_provider("openai", &cfg).is_err());
         assert_eq!(Gemini::default_thinking("gemini-2.5-flash"), Some(json!({"thinkingBudget": 0})));
         assert_eq!(Gemini::default_thinking("gemini-3.5-pro"), None);
+    }
+
+    #[test]
+    fn fake_script_file() {
+        let f = Fake::from_script_text("\u{feff}open \"notepad\"\r\nwait 500\r\n---\r\ndone \"ok\"\r\n");
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let mut t = String::new();
+            f.stream(&[Message::user("x")], &[], 10, &mut |c| {
+                t.push_str(c);
+                true
+            })
+            .unwrap();
+            got.push(t);
+        }
+        assert_eq!(got[0], "open \"notepad\"\nwait 500\n");
+        assert_eq!(got[1], "done \"ok\"\n");
+        assert!(got[2].contains("script ended"));
     }
 
     #[test]

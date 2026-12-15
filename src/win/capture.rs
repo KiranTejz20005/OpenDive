@@ -1,5 +1,5 @@
 //! Screenshots with GDI: the monitor under the pointer, or (private mode) one
-//! window. Freefall's own overlay excludes itself from capture.
+//! window. OpenDive's own overlay excludes itself from capture.
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};

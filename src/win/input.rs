@@ -1,5 +1,5 @@
 //! Mouse and keyboard with SendInput. Every injected event is tagged so the
-//! low-level hook can tell Freefall's input from the person's.
+//! low-level hook can tell OpenDive's input from the person's.
 
 use std::collections::BTreeSet;
 use std::thread::sleep;
@@ -15,12 +15,12 @@ use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 use crate::commands::Button;
 use crate::keys::{is_extended, is_modifier, virtual_key};
 
-/// dwExtraInfo on every event Freefall injects ("FFAL").
+/// dwExtraInfo on every event OpenDive injects ("FFAL").
 pub const TAG: usize = 0x4646_414C;
 
 fn send(inputs: &[INPUT]) -> Result<(), String> {
     let n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-    if n as usize == inputs.len() { Ok(()) } else { Err("input was blocked (another app may be elevated: run Freefall as administrator to control it)".into()) }
+    if n as usize == inputs.len() { Ok(()) } else { Err("input was blocked (another app may be elevated: run OpenDive as administrator to control it)".into()) }
 }
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
@@ -57,7 +57,7 @@ fn buttons(b: Button) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
     }
 }
 
-/// Keys and buttons Freefall is holding, released by `release_all`.
+/// Keys and buttons OpenDive is holding, released by `release_all`.
 #[derive(Default)]
 pub struct Input {
     keys: BTreeSet<String>,

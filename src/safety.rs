@@ -1,6 +1,6 @@
 //! Safety gate: allow / confirm / deny every command before it runs.
 //!
-//! Order of checks (ported from Freefall's safety/gate.py, MIT):
+//! Order of checks:
 //! 1. Hard deny rules: dangerous shell text typed anywhere (`rm -rf`, `del`,
 //!    `format c:`, `Remove-Item`, encoded PowerShell ...).
 //! 2. Always-confirm rules: Shift+Delete (deletes without the Recycle Bin),
@@ -127,6 +127,17 @@ pub struct SafetyGate {
     /// Asked in command order for `confirm` verdicts when live.
     pub confirm: Option<ConfirmFn>,
     pub held: BTreeSet<String>,
+    /// Text typed since the last Return, so a shell command split across
+    /// several `type` and `press` lines is still caught (upstream #314).
+    pub pending_text: String,
+}
+
+const TEXT_STATE_LIMIT: usize = 4096;
+const MODIFIERS: &[&str] = &["cmd", "control", "option", "fn", "rightcmd", "rightcontrol", "rightoption"];
+
+fn delete_combo_reason(keys: &[String]) -> Option<String> {
+    let ks: BTreeSet<String> = keys.iter().map(|k| sideless(k)).collect();
+    confirm_combos().iter().any(|c| c.is_subset(&ks)).then(|| format!("deletes: {}", keys.join("+")))
 }
 
 impl SafetyGate {
@@ -140,6 +151,7 @@ impl SafetyGate {
             confirmations,
             confirm: None,
             held: BTreeSet::new(),
+            pending_text: String::new(),
         }
     }
 
@@ -152,11 +164,10 @@ impl SafetyGate {
                 return Some(Verdict::new(Action::Confirm, "multiline text presses Return"));
             }
         }
-        if let Verb::Press { keys } = &cmd.verb {
-            let ks: BTreeSet<String> = keys.iter().map(|k| sideless(k)).collect();
-            if confirm_combos().iter().any(|c| c.is_subset(&ks)) {
-                return Some(Verdict::new(Action::Confirm, format!("deletes: {}", keys.join("+"))));
-            }
+        if let Verb::Press { keys } = &cmd.verb
+            && let Some(reason) = delete_combo_reason(keys)
+        {
+            return Some(Verdict::new(Action::Confirm, reason));
         }
         None
     }
@@ -164,6 +175,8 @@ impl SafetyGate {
     pub fn needs_risk_check(&self, cmd: &Command) -> bool {
         match &cmd.verb {
             Verb::Hold(HoldKey::Mouse(_)) => true, // a button press, same risk as a click
+            // Holding a plain key (not a modifier or a navigation key) types it.
+            Verb::Hold(HoldKey::Key(k)) => !crate::keys::is_modifier(k) && !SAFE_KEYS.contains(&k.as_str()),
             Verb::Press { keys } => {
                 let ks: BTreeSet<String> = keys.iter().cloned().collect();
                 !(ks.iter().all(|k| SAFE_KEYS.contains(&k.as_str())) || safe_combos().contains(&ks))
@@ -186,10 +199,14 @@ impl SafetyGate {
         if let Some(d) = &self.decider {
             let images: Vec<Frame> = frame.cloned().into_iter().collect();
             match decide_with_timeout(d, vec![q.clone()], text.clone(), images, self.timeout) {
-                Some(Ok(a)) => {
-                    answer = a.into_iter().next();
-                    backend = d.name();
-                }
+                Some(Ok(a)) => match a.into_iter().next().filter(|a| a.score.is_some()) {
+                    Some(a) => {
+                        answer = Some(a);
+                        backend = d.name();
+                    }
+                    // An answer without a score is no answer (upstream #245).
+                    None => backend = "local (decider gave no score)".into(),
+                },
                 Some(Err(_)) => backend = "local (decider failed)".into(),
                 None => backend = "local (decider timed out)".into(),
             }
@@ -228,6 +245,17 @@ impl SafetyGate {
 
     /// Asks the user in command order and tracks held keys.
     pub fn finalize(&mut self, cmd: &Command, mut v: Verdict) -> Verdict {
+        // A delete shortcut split across `hold shift` and `press delete` still
+        // asks (upstream #332).
+        if v.action != Action::Deny
+            && let Some(reason) = self.held_delete_reason(cmd)
+        {
+            v = Verdict { action: Action::Confirm, reason, ..v };
+        }
+        let next_text = if v.action == Action::Deny { None } else { self.cumulative_text(cmd) };
+        if let Some(Err(())) = next_text {
+            return Verdict { action: Action::Deny, reason: "dangerous cumulative shell text".into(), ..v };
+        }
         if v.action == Action::Confirm && !self.confirmations {
             v.action = Action::Allow;
             v.reason.push_str(" (confirmations off)");
@@ -243,6 +271,9 @@ impl SafetyGate {
             }
         }
         if v.action != Action::Deny {
+            if let Some(Ok(t)) = next_text {
+                self.pending_text = t;
+            }
             match &cmd.verb {
                 Verb::Hold(k) => {
                     self.held.insert(hold_name(k));
@@ -255,6 +286,55 @@ impl SafetyGate {
             }
         }
         v
+    }
+
+    fn held_delete_reason(&self, cmd: &Command) -> Option<String> {
+        let held: Vec<String> = self.held.iter().filter(|k| !k.starts_with("mouse")).cloned().collect();
+        if held.is_empty() {
+            return None;
+        }
+        let keys: Vec<String> = match &cmd.verb {
+            Verb::Press { keys } => keys.clone(),
+            Verb::Hold(HoldKey::Key(k)) => vec![k.clone()],
+            _ => return None,
+        };
+        let mut combined = held.clone();
+        combined.extend(keys.into_iter().filter(|k| !held.contains(k)));
+        delete_combo_reason(&combined)
+    }
+
+    /// The text the focused app will hold after this command, if it changes:
+    /// Ok(new text), or Err when that text is a dangerous shell command.
+    fn cumulative_text(&self, cmd: &Command) -> Option<Result<String, ()>> {
+        let candidate = match &cmd.verb {
+            Verb::Type { text } | Verb::ElType { text, .. } => format!("{}{text}", self.pending_text),
+            Verb::Press { keys } => {
+                if keys.iter().any(|k| MODIFIERS.contains(&k.as_str())) {
+                    return None;
+                }
+                let plain: Vec<&String> = keys.iter().filter(|k| *k != "shift" && *k != "rightshift").collect();
+                if plain.len() != 1 {
+                    return None;
+                }
+                match plain[0].as_str() {
+                    "return" | "enter" => return Some(Ok(String::new())),
+                    "space" => format!("{} ", self.pending_text),
+                    "backspace" => {
+                        let mut t = self.pending_text.clone();
+                        t.pop();
+                        t
+                    }
+                    k if k.chars().count() == 1 => format!("{}{k}", self.pending_text),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if dangerous_text(&candidate) {
+            return Some(Err(()));
+        }
+        let skip = candidate.chars().count().saturating_sub(TEXT_STATE_LIMIT);
+        Some(Ok(candidate.chars().skip(skip).collect()))
     }
 
     pub fn check(&mut self, cmd: &Command, frame: Option<&Frame>, context: &str) -> Verdict {
@@ -313,5 +393,33 @@ mod tests {
         assert_eq!(live.check(&cmd("press shift+delete"), None, "").action, Action::Deny);
         live.confirm = Some(Box::new(|_, _| true));
         assert_eq!(live.check(&cmd("press shift+delete"), None, "").action, Action::Allow);
+    }
+
+    #[test]
+    fn shell_text_split_across_lines_is_denied() {
+        let mut g = SafetyGate::new(None, 0.6, 1.0, false, true);
+        assert_ne!(g.check(&cmd("type \"Remove-\""), None, "").action, Action::Deny);
+        assert_eq!(g.check(&cmd("type \"Item -Recurse C:\\x\""), None, "").action, Action::Deny);
+        // Return starts a fresh line, so the same words later are ordinary text.
+        let mut g = SafetyGate::new(None, 0.6, 1.0, false, true);
+        g.check(&cmd("type \"Remove-\""), None, "");
+        g.check(&cmd("press enter"), None, "");
+        assert_ne!(g.check(&cmd("type \"Item -Recurse notes\""), None, "").action, Action::Deny);
+        // Typed letter by letter with key presses.
+        let mut g = SafetyGate::new(None, 0.6, 1.0, false, true);
+        g.check(&cmd("type \"x; shut\""), None, "");
+        g.check(&cmd("press d"), None, "");
+        g.check(&cmd("press o"), None, "");
+        g.check(&cmd("press w"), None, "");
+        assert_eq!(g.check(&cmd("type \"n /s\""), None, "").action, Action::Deny);
+    }
+
+    #[test]
+    fn held_shift_then_delete_asks() {
+        let mut g = SafetyGate::new(None, 0.6, 1.0, false, true);
+        assert_eq!(g.check(&cmd("hold shift"), None, "").action, Action::Allow);
+        assert_eq!(g.check(&cmd("press delete"), None, "").action, Action::Confirm);
+        g.check(&cmd("release shift"), None, "");
+        assert!(!g.check(&cmd("press delete"), None, "").reason.starts_with("deletes"));
     }
 }

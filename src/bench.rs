@@ -1,4 +1,4 @@
-//! `freefall bench`: how fast the loop is on this machine. Capture and JPEG
+//! `opendive bench`: how fast the loop is on this machine. Capture and JPEG
 //! encode time per frame, the frame size sent to the model, and (with a
 //! provider) time to first token for one planning call.
 

@@ -7,22 +7,37 @@ use std::time::Duration;
 
 use crate::config::redact;
 
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let mut b = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(90))
-            .user_agent(concat!("freefall-windows/", env!("CARGO_PKG_VERSION")));
-        if let Ok(tls) = native_tls::TlsConnector::new() {
-            b = b.tls_connector(Arc::new(tls));
-        }
-        b.build()
-    })
+fn build(env_proxy: bool) -> ureq::Agent {
+    let mut b = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(90))
+        .user_agent(concat!("opendive/", env!("CARGO_PKG_VERSION")))
+        .try_proxy_from_env(env_proxy);
+    if let Ok(tls) = native_tls::TlsConnector::new() {
+        b = b.tls_connector(Arc::new(tls));
+    }
+    b.build()
+}
+
+/// True for a URL on this computer (localhost, 127.x, [::1]).
+pub fn is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = if let Some(r) = rest.strip_prefix('[') { r.split(']').next().unwrap_or("") } else { rest.split(['/', ':']).next().unwrap_or("") };
+    let host = host.to_ascii_lowercase();
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Remote services go through the system's HTTPS_PROXY / HTTP_PROXY when one
+/// is set; a model server on this computer never does (upstream #79), so a
+/// corporate proxy cannot break or see local models.
+fn agent(url: &str) -> &'static ureq::Agent {
+    static REMOTE: OnceLock<ureq::Agent> = OnceLock::new();
+    static LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
+    if is_loopback(url) { LOCAL.get_or_init(|| build(false)) } else { REMOTE.get_or_init(|| build(true)) }
 }
 
 fn request(method: &str, url: &str, headers: &[(&str, String)]) -> ureq::Request {
-    let mut r = agent().request(method, url);
+    let mut r = agent(url).request(method, url);
     for (k, v) in headers {
         r = r.set(k, v);
     }

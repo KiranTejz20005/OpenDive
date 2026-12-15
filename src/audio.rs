@@ -1,6 +1,6 @@
 //! Voice: WAV encoding, an energy voice detector, and speech to text.
 //!
-//! STT backends (one `vendor:model` string, from Freefall's audio/stt.py, MIT):
+//! STT backends (one `vendor:model` string):
 //! - `openai:<model>` and any OpenAI-compatible `/audio/transcriptions`
 //!   (`groq:`, `openai-compatible:`, `vllm:` ...)
 //! - `gemini:<model>` generateContent with inline WAV
@@ -152,7 +152,7 @@ impl Stt for OpenAiStt {
         format!("{}:{}", self.vendor, self.model)
     }
     fn transcribe(&self, samples: &[i16]) -> Result<String, String> {
-        let boundary = format!("freefall{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(7));
+        let boundary = format!("opendive{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(7));
         let body = multipart(&boundary, &[("model", &self.model), ("response_format", "json")], "file", "speech.wav", "audio/wav", &wav(samples, RATE));
         let mut headers = vec![("Content-Type", format!("multipart/form-data; boundary={boundary}"))];
         match &self.key {

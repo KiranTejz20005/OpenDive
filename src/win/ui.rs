@@ -1,6 +1,6 @@
 //! The visible parts: a tray icon with a menu, a click-through overlay that
-//! shows where Freefall acts (excluded from its own screenshots), a small
-//! "Ask Freefall" box, and Yes/No confirmations. Plain Win32 and GDI.
+//! shows where OpenDive acts (excluded from its own screenshots), a small
+//! "Ask OpenDive" box, and Yes/No confirmations. Plain Win32 and GDI.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -127,8 +127,8 @@ fn send(cmd: TrayCmd) {
 
 /// Ask before a risky step. Defaults to No.
 pub fn confirm(what: &str, reason: &str) -> bool {
-    let text = wide(&format!("Freefall wants to:\n\n{what}\n\nWhy it asks: {reason}\n\nRun it?"));
-    let title = wide("Freefall: confirm");
+    let text = wide(&format!("OpenDive wants to:\n\n{what}\n\nWhy it asks: {reason}\n\nRun it?"));
+    let title = wide("OpenDive: confirm");
     let r = unsafe {
         MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND)
     };
@@ -289,7 +289,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 }
 
 fn create_overlay() {
-    let class = register("FreefallOverlay", Some(overlay_proc));
+    let class = register("OpenDiveOverlay", Some(overlay_proc));
     let vs = virtual_screen();
     unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();
@@ -319,12 +319,24 @@ fn create_overlay() {
 
 // ---------- tray ----------
 
+/// The OpenDive icon from the exe's resources (id 1), at the tray's size.
+fn app_icon() -> HICON {
+    unsafe {
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        match LoadImageW(Some(module.into()), PCWSTR(std::ptr::without_provenance(1)) /* MAKEINTRESOURCE(1) */, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR) {
+            Ok(h) if !h.is_invalid() => HICON(h.0),
+            _ => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+        }
+    }
+}
+
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
-    let tip = "Freefall (Ctrl+Space to talk, Esc twice to stop)";
+    nid.hIcon = app_icon();
+    let tip = "OpenDive (Ctrl+Space to talk, Esc twice to stop)";
     for (i, c) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = c;
     }
@@ -348,7 +360,7 @@ fn show_menu(hwnd: HWND) {
         append(modes, 11, "Drive (act for me)", st.mode == Mode::Drive);
         append(modes, 12, "Guide (point, I click)", st.mode == Mode::Guide);
         append(modes, 13, "Background (keys only)", st.mode == Mode::Background);
-        append(menu, 1, "Ask Freefall…", false);
+        append(menu, 1, "Ask OpenDive…", false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let label = wide(&format!("Mode: {}", st.mode.name()));
         let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, modes.0 as usize, PCWSTR(label.as_ptr()));
@@ -421,10 +433,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 pub fn run_ui(events: Sender<TrayCmd>) {
     let _ = EVENTS.set(Mutex::new(events));
     create_overlay();
-    let class = register("FreefallTray", Some(tray_proc));
+    let class = register("OpenDiveTray", Some(tray_proc));
     unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();
-        let title = wide("Freefall");
+        let title = wide("OpenDive");
         let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(inst.into()), None) else {
             return;
         };
@@ -500,7 +512,7 @@ fn child(parent: HWND, class: &str, text: &str, style: WINDOW_STYLE, ex: WINDOW_
 /// A one-line text box. Returns None when cancelled. `secret` hides typing
 /// (for API keys). Runs its own message loop on the calling thread.
 pub fn input_box(title: &str, prompt: &str, secret: bool) -> Option<String> {
-    let class = register("FreefallInput", Some(input_proc));
+    let class = register("OpenDiveInput", Some(input_proc));
     let t = wide(title);
     let (w, h) = (560, 150);
     unsafe {

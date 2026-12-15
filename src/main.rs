@@ -1,44 +1,53 @@
-//! `freefall` with no arguments starts the tray app. Subcommands are for
-//! the terminal, scripts and other agents; see `freefall help`.
-#![cfg_attr(windows, windows_subsystem = "windows")]
+//! `opendive` with no arguments starts the tray app. Subcommands are for
+//! the terminal, scripts and other agents; see `opendive help`.
 
 use std::io::Read;
 #[cfg(windows)]
 use std::io::BufRead;
 use std::sync::Arc;
 
-use freefall::brain::{Agent, Signals, TerminalUi, Ui};
-use freefall::computer::{Computer, FakeComputer};
-use freefall::config::{Config, Mode, data_dir, split_spec};
-use freefall::decide::get_decider;
-use freefall::mcp::{MakeComputer, Server, StderrUi};
-use freefall::providers::get_provider;
+use opendive::brain::{Agent, Signals, TerminalUi, Ui};
+use opendive::computer::{Computer, FakeComputer};
+use opendive::config::{Config, Mode, data_dir, split_spec};
+use opendive::decide::get_decider;
+use opendive::mcp::{MakeComputer, Server, StderrUi};
+use opendive::providers::get_provider;
 
-const HELP: &str = "Freefall for Windows: talk, it clicks.
+const HELP: &str = "OpenDive for Windows: talk, it clicks.
 
-  freefall                       start the tray app (Ctrl+Space to talk, Esc twice to stop)
-  freefall run \"task\"            run one task from the terminal
+  opendive                       start the tray app (Ctrl+Space to talk, Esc twice to stop)
+  opendive run \"task\"            run one task from the terminal
       --mode dry-run|drive|guide|background   (default: your setting, dry run at first)
       --provider vendor:model    e.g. openai:gpt-5-mini, anthropic:claude-…, ollama:qwen2.5vl
       --fake                     use a blank fake screen (nothing on your screen is touched)
       --yes                      answer risky-step confirmations in the terminal
-  freefall demo                  a dry run with the built-in demo model, no key needed
-  freefall live                  always-listening mode in the terminal (Esc twice to stop)
-  freefall mcp                   MCP server on stdio for other agents
-  freefall key set VENDOR        read a key from stdin into Windows Credential Manager
-  freefall key delete VENDOR
-  freefall doctor                show settings, keys found, screens and data folder
-  freefall bench [N] [--model]   time capture and encode (and the model's first token)
-  freefall replay FILE.jsonl     read back a saved run and re-check it against today's rules
-  freefall config                print the settings file path and contents
+  opendive demo                  a dry run with the built-in demo model, no key needed
+  opendive live                  always-listening mode in the terminal (Esc twice to stop)
+  opendive mcp                   MCP server on stdio for other agents
+  opendive key set VENDOR        read a key from stdin into Windows Credential Manager
+  opendive key delete VENDOR
+  opendive doctor                show settings, keys found, screens and data folder
+  opendive bench [N] [--model]   time capture and encode (and the model's first token)
+  opendive replay FILE.jsonl     read back a saved run and re-check it against today's rules
+  opendive config                print the settings file path and contents
 ";
 
-fn attach_console() {
-    #[cfg(windows)]
+/// opendive.exe is a console program, so `opendive run …` in a terminal
+/// waits, prints and reads answers like any command. Started with no
+/// arguments from Explorer, Windows gives it a console of its own: hide it,
+/// since the tray app needs none. A console shared with a terminal is kept.
+#[cfg(windows)]
+fn drop_own_console() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetConsoleWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
     unsafe {
-        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole};
-        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
-            let _ = AllocConsole();
+        let mut ids = [0u32; 4];
+        if GetConsoleProcessList(&mut ids) <= 1 {
+            let w = GetConsoleWindow();
+            if !w.is_invalid() {
+                let _ = ShowWindow(w, SW_HIDE);
+            }
+            let _ = FreeConsole();
         }
     }
 }
@@ -46,8 +55,8 @@ fn attach_console() {
 fn make_computer(cfg: &Config, fake: bool) -> Box<dyn Computer> {
     #[cfg(windows)]
     if !fake {
-        freefall::win::dpi_aware();
-        return Box::new(freefall::win::computer::WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold));
+        opendive::win::dpi_aware();
+        return Box::new(opendive::win::computer::WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold));
     }
     let _ = (cfg, fake);
     Box::new(FakeComputer::default())
@@ -98,7 +107,7 @@ fn run_task(mut cfg: Config, args: &[String]) -> i32 {
     }
     let task = positional(args).join(" ");
     if task.trim().is_empty() {
-        eprintln!("say what to do: freefall run \"open notepad and type hello\"");
+        eprintln!("say what to do: opendive run \"open notepad and type hello\"");
         return 2;
     }
     let fake = flag(args, "--fake") || !cfg!(windows);
@@ -115,8 +124,8 @@ fn run_task(mut cfg: Config, args: &[String]) -> i32 {
     #[cfg(windows)]
     if !fake {
         let (tx, _rx) = std::sync::mpsc::channel();
-        freefall::win::hook::start(signals.clone(), tx);
-        freefall::win::hook::AGENT_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+        opendive::win::hook::start(signals.clone(), tx);
+        opendive::win::hook::AGENT_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
         std::mem::forget(_rx);
     }
     let mut computer = make_computer(&cfg, fake);
@@ -156,7 +165,7 @@ fn doctor(cfg: &Config) -> i32 {
         println!("  key for {v}: {}", if found { "found" } else { "not set" });
     }
     #[cfg(windows)]
-    for m in freefall::win::capture::monitors() {
+    for m in opendive::win::capture::monitors() {
         println!("  screen {}: {}x{} at ({}, {}){}", m.index, m.rect[2], m.rect[3], m.rect[0], m.rect[1], if m.primary { " (main)" } else { "" });
     }
     match get_provider(&cfg.provider, cfg) {
@@ -168,13 +177,13 @@ fn doctor(cfg: &Config) -> i32 {
 
 fn key(args: &[String]) -> i32 {
     let (Some(op), Some(vendor)) = (args.first(), args.get(1)) else {
-        eprintln!("freefall key set VENDOR   (then paste the key and press Enter)");
+        eprintln!("opendive key set VENDOR   (then paste the key and press Enter)");
         return 2;
     };
-    let vendor = freefall::config::key_vendor(&vendor.to_lowercase()).to_string();
+    let vendor = opendive::config::key_vendor(&vendor.to_lowercase()).to_string();
     #[cfg(windows)]
     {
-        use freefall::win::creds;
+        use opendive::win::creds;
         match op.as_str() {
             "set" => {
                 eprintln!("Paste the {vendor} key and press Enter:");
@@ -185,7 +194,7 @@ fn key(args: &[String]) -> i32 {
                     return 2;
                 }
                 match creds::write(&vendor, s.trim()) {
-                    Ok(()) => println!("Saved in Windows Credential Manager as Freefall/{vendor}."),
+                    Ok(()) => println!("Saved in Windows Credential Manager as OpenDive/{vendor}."),
                     Err(e) => {
                         eprintln!("{e}");
                         return 1;
@@ -231,7 +240,7 @@ fn bench(cfg: Config, args: &[String]) -> i32 {
     } else {
         None
     };
-    match freefall::bench::run(&cfg, computer.as_mut(), n, provider.as_deref()) {
+    match opendive::bench::run(&cfg, computer.as_mut(), n, provider.as_deref()) {
         Ok(b) => {
             for l in b.report() {
                 println!("{l}");
@@ -247,7 +256,7 @@ fn bench(cfg: Config, args: &[String]) -> i32 {
 
 fn replay(args: &[String]) -> i32 {
     let Some(path) = args.first() else {
-        eprintln!("freefall replay FILE.jsonl   (runs are saved in {})", data_dir().join("runs").display());
+        eprintln!("opendive replay FILE.jsonl   (runs are saved in {})", data_dir().join("runs").display());
         return 2;
     };
     let mut s = String::new();
@@ -255,7 +264,7 @@ fn replay(args: &[String]) -> i32 {
         eprintln!("{path}: {e}");
         return 1;
     }
-    let r = freefall::replay::replay(&s);
+    let r = opendive::replay::replay(&s);
     for l in &r.lines {
         println!("{l}");
     }
@@ -273,7 +282,7 @@ fn replay(args: &[String]) -> i32 {
 fn live(cfg: Config) -> i32 {
     #[cfg(windows)]
     {
-        use freefall::audio::get_stt;
+        use opendive::audio::get_stt;
         let stt = match get_stt(&cfg.stt, &cfg) {
             Ok(s) => s,
             Err(e) => {
@@ -288,7 +297,7 @@ fn live(cfg: Config) -> i32 {
                 return 1;
             }
         };
-        let (mic, rx) = match freefall::win::audio::Mic::start() {
+        let (mic, rx) = match opendive::win::audio::Mic::start() {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("{e}");
@@ -297,11 +306,11 @@ fn live(cfg: Config) -> i32 {
         };
         let quit = Signals::default();
         let (tx, hook_rx) = std::sync::mpsc::channel();
-        freefall::win::hook::start(quit.clone(), tx);
+        opendive::win::hook::start(quit.clone(), tx);
         let stopper = quit.clone();
         std::thread::spawn(move || {
             for ev in hook_rx {
-                if ev == freefall::win::hook::HookEvent::Stop {
+                if ev == opendive::win::hook::HookEvent::Stop {
                     stopper.request_stop();
                     break;
                 }
@@ -311,7 +320,7 @@ fn live(cfg: Config) -> i32 {
         let decider = get_decider(&cfg.decider, &cfg).ok();
         let mut computer = make_computer(&cfg, false);
         let ui: Arc<dyn Ui> = Arc::new(TerminalUi { ask: cfg.confirmations });
-        freefall::live::run_live(cfg, rx, stt, provider, decider, computer.as_mut(), ui, quit);
+        opendive::live::run_live(cfg, rx, stt, provider, decider, computer.as_mut(), ui, quit);
         0
     }
     #[cfg(not(windows))]
@@ -324,19 +333,21 @@ fn live(cfg: Config) -> i32 {
 
 fn main() {
     #[cfg(windows)]
-    freefall::config::set_key_store(Box::new(freefall::win::creds::read));
+    opendive::config::set_key_store(Box::new(opendive::win::creds::read));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = Config::load();
     let Some(cmd) = args.first().cloned() else {
         #[cfg(windows)]
-        std::process::exit(freefall::win::app::run(cfg));
+        {
+            drop_own_console();
+            std::process::exit(opendive::win::app::run(cfg));
+        }
         #[cfg(not(windows))]
         {
             println!("{HELP}");
             return;
         }
     };
-    attach_console();
     let rest = &args[1..];
     let code = match cmd.as_str() {
         "run" => run_task(cfg, rest),
@@ -359,7 +370,7 @@ fn main() {
             0
         }
         "--version" | "version" => {
-            println!("freefall {}", env!("CARGO_PKG_VERSION"));
+            println!("opendive {}", env!("CARGO_PKG_VERSION"));
             0
         }
         other => {

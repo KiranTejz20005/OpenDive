@@ -1,13 +1,10 @@
 //! Key names and Windows virtual-key codes.
 //!
-//! The command grammar keeps Freefall's portable key names (`cmd`, `option`,
+//! The command grammar uses portable key names (`cmd`, `option`,
 //! `control`, `return`, ...) so prompts and logs read the same on every OS.
 //! On Windows `cmd` is the Windows key, `option` is Alt and `delete` is the
 //! Delete key (forward delete); Backspace stays `backspace`.
 //!
-//! The virtual-key table, the extended-key list and Unicode typing follow the
-//! Windows port in the aievolutionpl/Voice-control-agent fork of Freefall
-//! (`src/freefall/act/windows.py`, MIT), by way of Freefall's own Rust client.
 //! Pure: no Win32 calls, so it is tested on any OS.
 
 /// Canonical key names. Order does not matter.

@@ -40,7 +40,7 @@ impl AppUi {
     fn new(speak: bool) -> Self {
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("freefall.log")).ok();
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("opendive.log")).ok();
         AppUi { voice: Voice::start(), speak: speak.into(), log: std::sync::Mutex::new(log) }
     }
 }
@@ -206,11 +206,11 @@ impl App {
         let ui = self.ui.clone();
         let vendor_default = split_spec(&self.cfg.provider).0;
         std::thread::spawn(move || {
-            let Some(vendor) = ui::input_box("Freefall: API key", &format!("Which service? (openai, anthropic, gemini, openrouter). Now using: {vendor_default}"), false) else {
+            let Some(vendor) = ui::input_box("OpenDive: API key", &format!("Which service? (openai, anthropic, gemini, openrouter). Now using: {vendor_default}"), false) else {
                 return;
             };
             let vendor = crate::config::key_vendor(&vendor.to_lowercase()).to_string();
-            let Some(key) = ui::input_box("Freefall: API key", &format!("Paste your {vendor} API key. It is kept in Windows Credential Manager."), true) else {
+            let Some(key) = ui::input_box("OpenDive: API key", &format!("Paste your {vendor} API key. It is kept in Windows Credential Manager."), true) else {
                 return;
             };
             match creds::write(&vendor, &key) {
@@ -225,8 +225,8 @@ impl App {
             return;
         }
         ui::info(
-            "Welcome to Freefall",
-            "Freefall lives in the tray (bottom right).\n\n\
+            "Welcome to OpenDive",
+            "OpenDive lives in the tray (bottom right).\n\n\
              Hold Ctrl+Space and say what you want, or click the tray icon to type it.\n\
              Press Esc twice to stop at any time.\n\n\
              It starts in Dry run: it shows on screen what it would do and never clicks or types.\n\
@@ -234,7 +234,7 @@ impl App {
              Screenshots of your screen and your request go to the model service you choose.",
         );
         let vendor = split_spec(&self.cfg.provider).0;
-        if self.cfg.api_key(&vendor).is_none() && ui::yes_no("Freefall", &format!("Set your {vendor} API key now?")) {
+        if self.cfg.api_key(&vendor).is_none() && ui::yes_no("OpenDive", &format!("Set your {vendor} API key now?")) {
             let _ = self.events.send(Event::Tray(TrayCmd::SetKey));
         }
         self.cfg.onboarded = true;
@@ -274,7 +274,7 @@ pub fn run(cfg: Config) -> i32 {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         app.onboard();
-        app.ui.print("Freefall is ready. Ctrl+Space to talk.");
+        app.ui.print("OpenDive is ready. Ctrl+Space to talk.");
         for ev in rx {
             match ev {
                 Event::Request(t) => {
@@ -301,13 +301,13 @@ pub fn run(cfg: Config) -> i32 {
                 Event::Tray(TrayCmd::Ask) => {
                     let events = app.events.clone();
                     std::thread::spawn(move || {
-                        if let Some(t) = ui::input_box("Ask Freefall", "What should I do?", false) {
+                        if let Some(t) = ui::input_box("Ask OpenDive", "What should I do?", false) {
                             let _ = events.send(Event::Request(t));
                         }
                     });
                 }
                 Event::Tray(TrayCmd::Mode(m)) => {
-                    if m == Mode::Drive && app.cfg.mode != Mode::Drive && !ui::yes_no("Freefall", "Drive mode clicks and types for you. Risky steps still ask first. Switch to Drive?") {
+                    if m == Mode::Drive && app.cfg.mode != Mode::Drive && !ui::yes_no("OpenDive", "Drive mode clicks and types for you. Risky steps still ask first. Switch to Drive?") {
                         continue;
                     }
                     app.cfg.mode = m;

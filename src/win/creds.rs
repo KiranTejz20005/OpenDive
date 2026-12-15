@@ -1,5 +1,5 @@
 //! API keys in Windows Credential Manager (generic credentials named
-//! `Freefall/<vendor>`), never in the config file.
+//! `OpenDive/<vendor>`), never in the config file.
 
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Security::Credentials::{CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW};
@@ -8,12 +8,12 @@ use windows::core::{PCWSTR, PWSTR};
 use super::wide;
 
 fn target(vendor: &str) -> Vec<u16> {
-    wide(&format!("Freefall/{vendor}"))
+    wide(&format!("OpenDive/{vendor}"))
 }
 
 pub fn write(vendor: &str, secret: &str) -> Result<(), String> {
     let mut t = target(vendor);
-    let mut user = wide("freefall");
+    let mut user = wide("opendive");
     let blob = secret.as_bytes();
     let cred = CREDENTIALW {
         Flags: CRED_FLAGS(0),

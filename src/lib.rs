@@ -1,4 +1,4 @@
-//! Freefall for Windows: a voice and screen agent in one small Rust binary.
+//! OpenDive for Windows: a voice and screen agent in one small Rust binary.
 pub mod brain;
 pub mod commands;
 pub mod computer;

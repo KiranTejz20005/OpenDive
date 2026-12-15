@@ -4,7 +4,7 @@
 //!
 //! Synchronous and single-threaded on purpose: the stream reader calls back
 //! per text chunk, so a command runs while the model is still writing the next
-//! one, without an async runtime. Ported from Freefall's brain/loop.py (MIT).
+//! one, without an async runtime.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -106,7 +106,7 @@ pub fn global_shortcut(cmd: &Command) -> bool {
         || (ks.contains("control") && ks.contains("option") && ks.contains("forwarddelete"))
 }
 
-/// Append-only JSONL run log, for `freefall replay`.
+/// Append-only JSONL run log, for `opendive replay`.
 pub struct RunLog {
     file: Option<std::fs::File>,
     start: Instant,
@@ -505,7 +505,7 @@ impl<'a> Agent<'a> {
                 turn.refused = true;
                 confirmed.push(format!("{written} (refused: background mode)"));
                 feedback.push(format!(
-                    "{written} refused: in Background mode Freefall leaves your mouse alone and system keys (Start, alt+tab, win shortcuts) are off. Use element commands (press #N, type #N) and open \"App Name\". The rest of that turn was skipped."
+                    "{written} refused: in Background mode OpenDive leaves your mouse alone and system keys (Start, alt+tab, win shortcuts) are off. Use element commands (press #N, type #N) and open \"App Name\". The rest of that turn was skipped."
                 ));
                 self.ui.print(&format!("  REFUSED {}: background mode", cmd.raw));
             }

@@ -1,6 +1,6 @@
 //! Decider: bounded, typed judgments (risk score, done check, addressed to
 //! the assistant). `local` is an offline keyword heuristic; `structured:<spec>`
-//! asks any provider for a JSON answer. Ported from Freefall's decide package.
+//! asks any provider for a JSON answer.
 
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -97,7 +97,21 @@ pub fn risk_level(text: &str, levels: u32) -> f64 {
     let top = levels.max(2) - 1;
     let risky = re(
         &RISKY,
-        r"(?i)\b(send|sent|reply|forward|publish|post|tweet|delete|remove|erase|trash|empty\s+trash|permanently|uninstall|format|rm\s+-rf|drop\s+table|buy|purchase|pay|payment|checkout|place\s+order|order\s+now|transfer|wire|password|passcode|credentials?)\b",
+        // Each word with its forms (upstream #211): "deleting the file" asks,
+        // "sender", "payload" and "postcard" do not.
+        concat!(
+            r"(?i)\b(",
+            r"(re)?send(s|ing)?|(re)?sent|repl(y|ies|ying|ied)|forward(s|ing|ed)?|",
+            r"publish(es|ing|ed)?|post(s|ing|ed)?|tweet(s|ing|ed)?|",
+            r"delet(e|es|ing|ed)|remov(e|es|ing|ed)|eras(e|es|ing|ed)|trash(es|ing|ed)?|",
+            r"empt(y|ies|ying|ied)\s+(the\s+)?(trash|recycle\s+bin)|permanently|uninstall(s|ing|ed)?|format|",
+            r"rm\s+-rf|drop\s+table|",
+            r"buy(s|ing)?|bought|purchas(e|es|ing|ed)|pa(y|ys|ying|id)|payments?|checkout|",
+            r"(place|places|placing|placed)\s+(an?\s+|the\s+|your\s+|my\s+)?orders?|order\s+now|",
+            r"transfer(s|ring|red)?|wire|",
+            r"passwords?|passcodes?|passphrases?|credentials?|(api|secret|private)\s+keys?",
+            r")\b"
+        ),
     );
     let mild = re(&MILD, r"(?i)\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b");
     if risky.is_match(text) {
@@ -119,7 +133,7 @@ impl Decider for LocalDecider {
         let start = Instant::now();
         let imperative = re(
             &IMPERATIVE,
-            r"(?i)\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|can you|could you|please|help me|let'?s|freefall)\b",
+            r"(?i)\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|can you|could you|please|help me|let'?s|open ?dive)\b",
         );
         Ok(questions
             .iter()

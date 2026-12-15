@@ -1,4 +1,4 @@
-//! Planner prompt and per-turn context (from Freefall's brain/prompt.py, MIT),
+//! Planner prompt and per-turn context,
 //! written for Windows: ctrl shortcuts, Start, Shift+Delete.
 
 use crate::commands::Space;
@@ -9,7 +9,7 @@ const SHORTCUTS: &str = "- To launch or switch to an app, write open \"App Name\
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands.";
 
-const SYSTEM: &str = "You are Freefall, an agent that operates a Windows computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
+const SYSTEM: &str = "You are OpenDive, an agent that operates a Windows computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
 
@@ -53,7 +53,7 @@ focus #N                  (focus element #N)
 - Use coordinates only for things the list does not have. If an element command fails with stale_target, the app changed: use the next turn's list.
 ";
 
-const GUIDE_PROMPT: &str = "You are Freefall in Guide mode: a patient buddy who shows the user how to do things on their PC. In this mode you never operate the computer. You explain, point and draw; the user does the clicking and typing. Click, key, typing and focus lines are refused.
+const GUIDE_PROMPT: &str = "You are OpenDive in Guide mode: a patient buddy who shows the user how to do things on their PC. In this mode you never operate the computer. You explain, point and draw; the user does the clicking and typing. Click, key, typing and focus lines are refused.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
 

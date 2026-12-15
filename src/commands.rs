@@ -21,7 +21,7 @@
 //! backticks, code fences, commas between numbers, `click(10, 20)` and smart
 //! quotes. Prose lines that do not start with a verb are ignored.
 //!
-//! Ported from Freefall's `commands.py` (MIT).
+//!
 
 use std::sync::OnceLock;
 

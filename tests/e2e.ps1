@@ -1,0 +1,145 @@
+# End-to-end checks of opendive.exe on a real Windows desktop (GitHub's
+# windows runner). A scripted model plays the planner, so no API key is used:
+# everything below the model (capture, UI Automation, input, safety gate,
+# hook, tray, MCP, bench, replay) runs for real.
+param([string]$Exe = "target\release\opendive.exe")
+$ErrorActionPreference = "Stop"
+$Exe = (Resolve-Path $Exe).Path
+$work = Join-Path $env:RUNNER_TEMP "opendive-e2e"
+New-Item -ItemType Directory -Force $work | Out-Null
+$env:OPENDIVE_HOME = Join-Path $work "home"
+New-Item -ItemType Directory -Force $env:OPENDIVE_HOME | Out-Null
+'{"onboarded": true, "mode": "drive", "decider": "local", "log_runs": true}' | Set-Content -Encoding utf8 (Join-Path $env:OPENDIVE_HOME "config.json")
+$failed = @()
+function Check($name, $ok, $detail) {
+    if ($ok) { Write-Host "PASS  $name" } else { Write-Host "FAIL  $name  $detail"; $script:failed += $name }
+}
+function Shot($name) {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+    $bmp.Save((Join-Path $work "$name.png"))
+    $g.Dispose(); $bmp.Dispose()
+}
+function NotepadText {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $p = Get-Process notepad -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    if (-not $p) { return $null }
+    $A = [System.Windows.Automation.AutomationElement]
+    $root = $A::FromHandle($p.MainWindowHandle)
+    foreach ($t in @([System.Windows.Automation.ControlType]::Document, [System.Windows.Automation.ControlType]::Edit)) {
+        $c = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $t)
+        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c)
+        if ($el) {
+            $vp = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) { return $vp.Current.Value }
+            $tp = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) { return $tp.DocumentRange.GetText(-1) }
+        }
+    }
+    return ""
+}
+
+# 1. The basics.
+$v = & $Exe --version
+Check "version" ($v -match "^opendive \d") $v
+$h = & $Exe help | Out-String
+Check "help" ($h -match "opendive run") ""
+$d = & $Exe doctor | Out-String
+Write-Host $d
+Check "doctor sees a screen" ($d -match "screen 0: \d+x\d+") ""
+$demo = & $Exe demo | Out-String
+Check "demo" ($demo -match "done") $demo
+
+# 2. Bench: real screen capture and JPEG encoding.
+$bench = & $Exe bench 5 | Out-String
+Write-Host $bench
+Check "bench captures" ($LASTEXITCODE -eq 0 -and $bench -match "capture") $bench
+
+# 3. A real task in Drive mode: open Notepad and type into it.
+Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+$script1 = Join-Path $work "notepad.txt"
+@'
+open "notepad"
+wait 2500
+---
+type "Hello from OpenDive e2e"
+wait 500
+---
+done "Typed the greeting in Notepad."
+'@ | Set-Content -Encoding utf8 $script1
+$out = & $Exe run "open notepad and type a greeting" --mode drive --provider "fake:script:$script1" 2>&1 | Out-String
+Write-Host $out
+Shot "after-notepad"
+$text = NotepadText
+Write-Host "Notepad says: [$text]"
+Check "drive task exit code" ($LASTEXITCODE -eq 0) $out
+Check "notepad opened" ($null -ne $text) ""
+Check "text typed into notepad" ($text -like "*Hello from OpenDive e2e*") "got [$text]"
+
+# 4. The safety gate: a dangerous shell line typed in pieces is refused.
+$script2 = Join-Path $work "danger.txt"
+@'
+type "Remove-"
+type "Item -Recurse C:\Windows\Temp\x"
+---
+done "tried"
+'@ | Set-Content -Encoding utf8 $script2
+$out2 = & $Exe run "clean up" --mode drive --provider "fake:script:$script2" 2>&1 | Out-String
+Write-Host $out2
+$text2 = NotepadText
+Check "dangerous text refused" ($out2 -match "(?i)refus|denied|blocked") $out2
+Check "dangerous text not typed" ($text2 -notlike "*Item -Recurse*") "got [$text2]"
+Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+
+# 5. Replay the saved run logs.
+$log = Get-ChildItem (Join-Path $env:OPENDIVE_HOME "runs") -Filter *.jsonl -ErrorAction SilentlyContinue | Select-Object -First 1
+Check "run log written" ($null -ne $log) ""
+if ($log) {
+    $r = & $Exe replay $log.FullName | Out-String
+    Write-Host $r
+    Check "replay" ($LASTEXITCODE -eq 0) $r
+}
+
+# 6. MCP over stdio, as another agent would use it.
+$req = @(
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"opendive_observe","arguments":{}}}',
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"opendive_elements","arguments":{}}}',
+    '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"opendive_act","arguments":{"lines":["move 10 10","type \"rm -rf /\""]}}}'
+)
+$mcpOut = $req | & $Exe mcp 2>$null
+$replies = @($mcpOut | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+Check "mcp answers each request" ($replies.Count -eq 5) "got $($replies.Count)"
+Check "mcp initialize" ($replies[0].result.serverInfo.name -eq "opendive") ""
+Check "mcp lists 6 tools" ($replies[1].result.tools.Count -eq 6) ""
+$img = $replies[2].result.content | Where-Object { $_.type -eq "image" }
+Check "mcp screenshot is a JPEG" ($img -and $img.mimeType -eq "image/jpeg" -and $img.data.Length -gt 1000) ""
+Check "mcp elements" ($null -eq $replies[3].error) ($replies[3] | ConvertTo-Json -Depth 6)
+$act = $replies[4] | ConvertTo-Json -Depth 6
+Write-Host $act
+Check "mcp act stays dry run and refuses rm -rf" ($act -match "(?i)dry|would" -and $act -match "(?i)refus|denied|blocked") $act
+
+# 7. The tray app starts, stays up and quits.
+$p = Start-Process $Exe -PassThru
+Start-Sleep -Seconds 5
+Shot "tray"
+Check "tray app stays running" (-not $p.HasExited) "exit code $($p.ExitCode)"
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class W { [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t); }
+'@
+Check "tray window exists" ([W]::FindWindow("OpenDiveTray", $null) -ne [IntPtr]::Zero) ""
+Check "overlay window exists" ([W]::FindWindow("OpenDiveOverlay", $null) -ne [IntPtr]::Zero) ""
+if (-not $p.HasExited) {
+    $mb = [math]::Round((Get-Process -Id $p.Id).WorkingSet64 / 1MB, 1)
+    Write-Host "Tray app memory (working set): $mb MB"
+    Stop-Process -Id $p.Id -Force
+}
+
+if ($failed.Count) { Write-Host "`n$($failed.Count) failed: $($failed -join ', ')"; exit 1 }
+Write-Host "`nAll end-to-end checks passed."

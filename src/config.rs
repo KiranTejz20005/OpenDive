@@ -1,8 +1,8 @@
 //! Settings, API keys and base URLs.
 //!
-//! Settings live in `%APPDATA%\Freefall\config.json`. API keys never go in
+//! Settings live in `%APPDATA%\OpenDive\config.json`. API keys never go in
 //! that file: they come from environment variables or, on Windows, from
-//! Windows Credential Manager (`Freefall/<vendor>` generic credentials).
+//! Windows Credential Manager (`OpenDive/<vendor>` generic credentials).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -82,12 +82,12 @@ pub struct Config {
 
     /// Live mode: end-of-speech silence before a request is sent.
     pub live_silence_ms: u32,
-    /// Live mode: say "Freefall" first unless the request reads as a command.
+    /// Live mode: say "OpenDive" first unless the request reads as a command.
     pub live_wake_word: bool,
 
     /// Overrides of the default base URLs, by vendor.
     pub base_urls: HashMap<String, String>,
-    /// Write one JSONL log per run (for `freefall replay`).
+    /// Write one JSONL log per run (for `opendive replay`).
     pub log_runs: bool,
     pub onboarded: bool,
 }
@@ -210,8 +210,29 @@ impl Config {
         data_dir().join("config.json")
     }
 
+    /// The saved settings. A file that does not parse is moved aside to
+    /// `config.json.bad` (so a later save cannot overwrite it) and the
+    /// defaults are used; the error says what was wrong.
+    pub fn load_checked() -> (Config, Option<String>) {
+        let path = Self::path();
+        let Ok(text) = std::fs::read_to_string(&path) else { return (Config::default(), None) };
+        // Windows PowerShell 5 writes UTF-8 with a byte-order mark (upstream #299).
+        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+            Ok(c) => (c, None),
+            Err(e) => {
+                let bad = path.with_extension("json.bad");
+                let _ = std::fs::rename(&path, &bad);
+                (Config::default(), Some(format!("{} could not be read ({e}); it was moved to {} and the defaults are in use", path.display(), bad.display())))
+            }
+        }
+    }
+
     pub fn load() -> Config {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let (c, err) = Self::load_checked();
+        if let Some(e) = err {
+            eprintln!("{e}");
+        }
+        c
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -239,10 +260,10 @@ impl Config {
         Some(k.trim().to_string())
     }
 
-    /// Base URL for a vendor: env `FREEFALL_<VENDOR>_BASE_URL`, then config, then default.
+    /// Base URL for a vendor: env `OPENDIVE_<VENDOR>_BASE_URL`, then config, then default.
     /// Plain http is allowed only to this computer.
     pub fn base_url(&self, vendor: &str) -> Result<String, String> {
-        let env = std::env::var(format!("FREEFALL_{}_BASE_URL", vendor.to_uppercase().replace('-', "_"))).ok();
+        let env = std::env::var(format!("OPENDIVE_{}_BASE_URL", vendor.to_uppercase().replace('-', "_"))).ok();
         let url = env
             .or_else(|| self.base_urls.get(vendor).cloned())
             .or_else(|| default_base_url(vendor).map(String::from))
@@ -254,10 +275,8 @@ impl Config {
 }
 
 pub fn check_base_url(url: &str) -> Result<(), String> {
-    if let Some(rest) = url.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host.starts_with("127.");
-        if !loopback && std::env::var("FREEFALL_ALLOW_CLEARTEXT_BASE_URL").as_deref() != Ok("1") {
+    if url.starts_with("http://") {
+        if !crate::http::is_loopback(url) && std::env::var("OPENDIVE_ALLOW_CLEARTEXT_BASE_URL").as_deref() != Ok("1") {
             return Err(format!("{url} is unencrypted; use https:// or a server on this computer"));
         }
         return Ok(());
@@ -265,19 +284,19 @@ pub fn check_base_url(url: &str) -> Result<(), String> {
     if url.starts_with("https://") { Ok(()) } else { Err(format!("{url} is not an http(s) URL")) }
 }
 
-/// `%APPDATA%\Freefall` on Windows, `~/.config/freefall-windows` elsewhere.
-/// `FREEFALL_HOME` overrides it (tests, portable installs).
+/// `%APPDATA%\OpenDive` on Windows, `~/.config/opendive` elsewhere.
+/// `OPENDIVE_HOME` overrides it (tests, portable installs).
 pub fn data_dir() -> PathBuf {
-    if let Ok(h) = std::env::var("FREEFALL_HOME") {
+    if let Ok(h) = std::env::var("OPENDIVE_HOME") {
         return PathBuf::from(h);
     }
     if cfg!(windows)
         && let Ok(a) = std::env::var("APPDATA")
     {
-        return PathBuf::from(a).join("Freefall");
+        return PathBuf::from(a).join("OpenDive");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".config").join("freefall-windows")
+    PathBuf::from(home).join(".config").join("opendive")
 }
 
 #[cfg(test)]
@@ -289,6 +308,10 @@ mod tests {
         assert_eq!(split_spec("ollama:qwen3:8b"), ("ollama".into(), "qwen3:8b".into()));
         assert_eq!(Mode::parse("Dry_Run"), Some(Mode::DryRun));
         assert!(check_base_url("http://localhost:11434/v1").is_ok());
+        assert!(check_base_url("http://[::1]:8080/v1").is_ok());
+        assert!(check_base_url("http://127.0.0.1:8080").is_ok());
+        // A domain that only starts like a loopback address is not one.
+        assert!(check_base_url("http://127.evil.example/v1").is_err());
         assert!(check_base_url("http://example.com/v1").is_err());
         assert!(check_base_url("https://example.com/v1").is_ok());
         let c: Config = serde_json::from_str(r#"{"mode":"drive","max_turns":3}"#).unwrap();

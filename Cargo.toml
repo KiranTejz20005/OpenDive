@@ -1,20 +1,24 @@
 [package]
-name = "freefall-windows"
+name = "opendive"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "Freefall for Windows: talk, it clicks. A lightweight Rust port of the Freefall voice and screen agent."
+description = "OpenDive: talk, it clicks. A lightweight Windows voice and screen agent in Rust."
 publish = false
-default-run = "freefall"
+default-run = "opendive"
 
 [[bin]]
-name = "freefall"
+name = "opendive"
 path = "src/main.rs"
 
 [lib]
-name = "freefall"
+name = "opendive"
 path = "src/lib.rs"
+
+[build-dependencies]
+# Compiles the icon resource (rc.exe with MSVC, windres with MinGW). Build time only.
+embed-resource = "3"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

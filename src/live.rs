@@ -1,6 +1,6 @@
 //! Live mode: hands-free. The microphone is always listening; an energy voice
 //! detector cuts utterances, speech to text turns each into a request, and
-//! requests addressed to Freefall run (instant commands first, then the
+//! requests addressed to OpenDive run (instant commands first, then the
 //! planner). Speaking while a task runs interrupts it.
 //!
 //! The Mac app can also run a realtime speech model (Gemini Live, OpenAI
@@ -26,7 +26,9 @@ pub enum Heard {
     Request(String),
 }
 
-const STOP_WORDS: &[&str] = &["stop", "freefall stop", "stop freefall", "cancel", "never mind", "nevermind"];
+const STOP_WORDS: &[&str] = &["stop", "opendive stop", "stop opendive", "open dive stop", "stop open dive", "cancel", "never mind", "nevermind"];
+/// Ways speech to text writes the wake word, longest first.
+const WAKE: &[&str] = &["hey opendive", "hey open dive", "opendive", "open dive"];
 
 pub fn classify(text: &str, wake_word: bool) -> Heard {
     let t = text.trim().trim_end_matches(['.', '!', '?']).trim();
@@ -37,7 +39,7 @@ pub fn classify(text: &str, wake_word: bool) -> Heard {
     if STOP_WORDS.contains(&lower.as_str()) {
         return Heard::Stop;
     }
-    let named = lower.starts_with("freefall") || lower.starts_with("hey freefall") || lower.starts_with("free fall");
+    let named = WAKE.iter().any(|w| lower.starts_with(w));
     if wake_word && !named {
         return Heard::Ignore;
     }
@@ -49,7 +51,7 @@ pub fn classify(text: &str, wake_word: bool) -> Heard {
         }
     }
     let mut req = t.to_string();
-    for w in ["hey freefall", "freefall", "free fall"] {
+    for w in WAKE {
         if req.to_lowercase().starts_with(w) {
             req = req[w.len()..].to_string();
             break;
@@ -77,7 +79,7 @@ pub fn run_live(
     ui.print(&format!(
         "Live mode: listening ({}). {}",
         cfg.mode.name(),
-        if cfg.live_wake_word { "Start with \"Freefall\"." } else { "Just say what you want." }
+        if cfg.live_wake_word { "Start with \"OpenDive\"." } else { "Just say what you want." }
     ));
     let mut agent = Agent::new(cfg.clone(), provider, decider, computer, ui.clone(), task_signals.clone());
     loop {
@@ -138,8 +140,8 @@ mod tests {
 
     #[test]
     fn classifies() {
-        assert_eq!(classify("Freefall, open notepad.", true), Heard::Request("open notepad".into()));
-        assert_eq!(classify("hey freefall scroll down", true), Heard::Request("scroll down".into()));
+        assert_eq!(classify("OpenDive, open notepad.", true), Heard::Request("open notepad".into()));
+        assert_eq!(classify("hey open dive scroll down", true), Heard::Request("scroll down".into()));
         assert_eq!(classify("open notepad", true), Heard::Ignore);
         assert_eq!(classify("open notepad", false), Heard::Request("open notepad".into()));
         assert_eq!(classify("I had lunch", false), Heard::Ignore);

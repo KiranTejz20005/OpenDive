@@ -1,4 +1,4 @@
-//! `freefall replay run.jsonl`: read a saved run back as a readable story,
+//! `opendive replay run.jsonl`: read a saved run back as a readable story,
 //! and re-check every planner reply against today's parser and safety rules
 //! (a regression check after changing either). Nothing is executed.
 

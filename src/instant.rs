@@ -13,7 +13,7 @@
 //!
 //! A match becomes ordinary command lines that run through the safety gate
 //! and the mode exactly like model lines. No model, network or key needed.
-//! Ported from Freefall's `instant.py` (MIT), with Windows shortcuts.
+//!, with Windows shortcuts.
 
 use std::sync::OnceLock;
 
@@ -56,7 +56,7 @@ fn clean(text: &str) -> String {
     static POLITE: OnceLock<Regex> = OnceLock::new();
     static PLEASE: OnceLock<Regex> = OnceLock::new();
     let s = text.trim().replace('\u{2019}', "'");
-    let s = re(&POLITE, r"(?i)^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+").replace(&s, "").to_string();
+    let s = re(&POLITE, r"(?i)^(?:please\s+|(?:hey\s+)?open\s?dive[,\s]+|can you\s+|could you\s+)+").replace(&s, "").to_string();
     let s = re(&PLEASE, r"(?i)\s+please$").replace(&s, "").to_string();
     s.trim_end_matches([' ', '.', '!']).trim().to_string()
 }
@@ -223,7 +223,7 @@ pub fn plan(intent: &Intent, width: i64, height: i64, pointer: Option<(i64, i64)
         Intent::Open(n) => vec![format!("open {}", quote(n))],
         Intent::Click { right, count } => {
             if pointer.is_none() {
-                return Err("Point at what to click, then say \u{201c}click\u{201d}: the pointer is not over the screen Freefall sees.".into());
+                return Err("Point at what to click, then say \u{201c}click\u{201d}: the pointer is not over the screen OpenDive sees.".into());
             }
             if *count == 2 {
                 vec![format!("double {x} {y}")]

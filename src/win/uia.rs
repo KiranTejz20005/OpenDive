@@ -3,7 +3,6 @@
 //!
 //! COM objects stay on one worker thread; the agent talks to it by message.
 //! Password fields are listed as fields but their value is never read.
-//! Control mapping and press order follow Freefall's Windows client (MIT).
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;

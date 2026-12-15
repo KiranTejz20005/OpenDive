@@ -101,6 +101,22 @@ Check "dangerous text refused" ($out2 -match "(?i)refus|denied|blocked") $out2
 Check "dangerous text not typed" ($text2 -notlike "*Item -Recurse*") "got [$text2]"
 Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
 
+# 4b. Esc twice stops a running task.
+$script3 = Join-Path $work "long.txt"
+((1..20 | ForEach-Object { "wait 1500`nnote `"step $_`"" }) -join "`n---`n") | Set-Content -Encoding utf8 $script3
+$outFile = Join-Path $work "esc.txt"
+$long = Start-Process $Exe -ArgumentList @("run", "wait around", "--mode", "drive", "--provider", "fake:script:$script3") -PassThru -NoNewWindow -RedirectStandardOutput $outFile
+Start-Sleep -Seconds 4
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+Start-Sleep -Milliseconds 150
+[System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+$stopped = $long.WaitForExit(8000)
+if (-not $stopped) { Stop-Process -Id $long.Id -Force }
+$escOut = Get-Content $outFile -Raw
+Write-Host $escOut
+Check "Esc twice stops a run" ($stopped -and $escOut -match "stopped") $escOut
+
 # 5. Replay the saved run logs.
 $log = Get-ChildItem (Join-Path $env:OPENDIVE_HOME "runs") -Filter *.jsonl -ErrorAction SilentlyContinue | Select-Object -First 1
 Check "run log written" ($null -ne $log) ""

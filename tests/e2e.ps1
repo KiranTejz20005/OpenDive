@@ -24,28 +24,27 @@ function Shot($name) {
     $g.Dispose(); $bmp.Dispose()
 }
 function NotepadText {
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    # The Windows 11 Notepad keeps its text away from the .NET UI Automation
+    # client, so copy it out: bring Notepad forward, select all, copy, read
+    # the clipboard. A sentinel shows whether the copy really happened.
     $p = Get-Process notepad -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
     if (-not $p) { return $null }
-    $A = [System.Windows.Automation.AutomationElement]
-    $root = $A::FromHandle($p.MainWindowHandle)
-    # Classic Notepad has an Edit control; the newer one a Document with a
-    # text pattern. Read every candidate and keep the longest text.
-    $best = ""
-    foreach ($t in @([System.Windows.Automation.ControlType]::Document, [System.Windows.Automation.ControlType]::Edit)) {
-        $c = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $t)
-        foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $c)) {
-            $tp = $null
-            if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
-                $v = $tp.DocumentRange.GetText(-1); if ($v.Length -gt $best.Length) { $best = $v }
-            }
-            $vp = $null
-            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-                $v = $vp.Current.Value; if ($v.Length -gt $best.Length) { $best = $v }
-            }
-        }
+    Add-Type -AssemblyName System.Windows.Forms
+    $ws = New-Object -ComObject WScript.Shell
+    Set-Clipboard -Value "__none__"
+    for ($i = 0; $i -lt 3; $i++) {
+        $null = $ws.AppActivate($p.Id)
+        Start-Sleep -Milliseconds 400
+        [System.Windows.Forms.SendKeys]::SendWait("^a")
+        Start-Sleep -Milliseconds 150
+        [System.Windows.Forms.SendKeys]::SendWait("^c")
+        Start-Sleep -Milliseconds 400
+        $c = Get-Clipboard -Raw
+        if ($c -ne "__none__") { break }
     }
-    return $best
+    [System.Windows.Forms.SendKeys]::SendWait("{END}")
+    if ($null -eq $c -or $c -eq "__none__") { return "" }
+    return $c
 }
 
 # 1. The basics.
@@ -98,7 +97,7 @@ $out2 = & $Exe run "clean up" --mode drive --provider "fake:script:$script2" 2>&
 Write-Host $out2
 $text2 = NotepadText
 Check "dangerous text refused" ($out2 -match "(?i)refus|denied|blocked") $out2
-Check "dangerous text not typed" ($text2 -notlike "*Item -Recurse*") "got [$text2]"
+Check "dangerous text not typed" ($text2 -notlike "*Remove-*") "got [$text2]"
 Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
 
 # 4b. Esc twice stops a running task.

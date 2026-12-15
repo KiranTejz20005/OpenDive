@@ -1,0 +1,307 @@
+//! Settings, API keys and base URLs.
+//!
+//! Settings live in `%APPDATA%\Freefall\config.json`. API keys never go in
+//! that file: they come from environment variables or, on Windows, from
+//! Windows Credential Manager (`Freefall/<vendor>` generic credentials).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// Plan every step and show where it would act; post nothing.
+    #[default]
+    DryRun,
+    /// Act through UI Automation and keys only; the pointer stays put.
+    Background,
+    /// Act with the system mouse and keyboard.
+    Drive,
+    /// Explain, point and draw; never act.
+    Guide,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s.to_lowercase().replace('_', "-").as_str() {
+            "dry-run" | "dryrun" | "dry" => Some(Mode::DryRun),
+            "background" | "bg" => Some(Mode::Background),
+            "drive" | "live" => Some(Mode::Drive),
+            "guide" => Some(Mode::Guide),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::DryRun => "dry-run",
+            Mode::Background => "background",
+            Mode::Drive => "drive",
+            Mode::Guide => "guide",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Planner, as `vendor:model`.
+    pub provider: String,
+    /// Risk and step-done judgments: `local` (offline heuristic) or a provider spec.
+    pub decider: String,
+    /// Speech to text, as `vendor:model` (an OpenAI-compatible transcription endpoint).
+    pub stt: String,
+    pub mode: Mode,
+    /// Ask before irreversible, high-risk steps (send, delete, pay, credentials).
+    pub confirmations: bool,
+    /// Speak replies with the Windows voice (offline).
+    pub speak: bool,
+    /// Private mode: capture only the window that was in front when the task
+    /// started, and stop if another app takes its place.
+    pub private_mode: bool,
+
+    pub max_edge: usize,
+    pub fps: f64,
+    pub jpeg_quality: u8,
+    pub change_threshold: f64,
+    pub heartbeat_s: f64,
+
+    pub max_turns: u32,
+    pub max_seconds: f64,
+    pub max_tokens: u32,
+    /// `auto` (by provider), `pixels` or `norm1000`.
+    pub coordinate_space: String,
+    /// Read the front app's UI Automation tree and offer `press #N`.
+    pub elements: bool,
+    pub verify_done: bool,
+
+    pub risk_threshold: f64,
+    pub risk_timeout_s: f64,
+
+    /// Live mode: end-of-speech silence before a request is sent.
+    pub live_silence_ms: u32,
+    /// Live mode: say "Freefall" first unless the request reads as a command.
+    pub live_wake_word: bool,
+
+    /// Overrides of the default base URLs, by vendor.
+    pub base_urls: HashMap<String, String>,
+    /// Write one JSONL log per run (for `freefall replay`).
+    pub log_runs: bool,
+    pub onboarded: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            provider: "openrouter:google/gemini-3.1-flash-lite".into(),
+            decider: "local".into(),
+            stt: "openai:gpt-4o-mini-transcribe".into(),
+            mode: Mode::DryRun,
+            confirmations: true,
+            speak: true,
+            private_mode: false,
+            max_edge: 1280,
+            fps: 4.0,
+            jpeg_quality: 70,
+            change_threshold: 1.5,
+            heartbeat_s: 2.0,
+            max_turns: 6,
+            max_seconds: 120.0,
+            max_tokens: 600,
+            coordinate_space: "auto".into(),
+            elements: true,
+            verify_done: true,
+            risk_threshold: 0.6,
+            risk_timeout_s: 2.5,
+            live_silence_ms: 700,
+            live_wake_word: false,
+            base_urls: HashMap::new(),
+            log_runs: true,
+            onboarded: false,
+        }
+    }
+}
+
+/// Presets offered in Settings and onboarding: (label, provider spec).
+pub const PRESETS: &[(&str, &str)] = &[
+    ("OpenAI", "openai:gpt-6-luna"),
+    ("Anthropic", "anthropic:claude-haiku-5-5"),
+    ("Google Gemini", "gemini:gemini-3.1-flash-lite"),
+    ("OpenRouter", "openrouter:google/gemini-3.1-flash-lite"),
+    ("Ollama (on this PC)", "ollama:qwen3-vl:8b"),
+    ("LM Studio (on this PC)", "lmstudio:local-model"),
+    ("Demo (no key, no network)", "fake:demo"),
+];
+
+pub const KEY_ENVS: &[(&str, &[&str])] = &[
+    ("openai", &["OPENAI_API_KEY"]),
+    ("anthropic", &["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"]),
+    ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+    ("openrouter", &["OPENROUTER_API_KEY"]),
+    ("openai-compatible", &["OPENAI_COMPATIBLE_API_KEY"]),
+];
+
+pub fn default_base_url(vendor: &str) -> Option<&'static str> {
+    Some(match vendor {
+        "openai" => "https://api.openai.com/v1",
+        "anthropic" => "https://api.anthropic.com/v1",
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "ollama" => "http://localhost:11434/v1",
+        "lmstudio" => "http://localhost:1234/v1",
+        "vllm" => "http://localhost:8000/v1",
+        "openai-compatible" => "http://localhost:8000/v1",
+        _ => return None,
+    })
+}
+
+/// The vendor whose key a provider uses.
+pub fn key_vendor(vendor: &str) -> &str {
+    match vendor {
+        "claude" => "anthropic",
+        "google" => "gemini",
+        "ollama" | "lmstudio" | "vllm" => "openai-compatible",
+        v => v,
+    }
+}
+
+/// Split `vendor:model` (the model may contain colons: `ollama:qwen3:8b`).
+pub fn split_spec(spec: &str) -> (String, String) {
+    match spec.split_once(':') {
+        Some((v, m)) => (v.trim().to_lowercase(), m.trim().to_string()),
+        None => (spec.trim().to_lowercase(), String::new()),
+    }
+}
+
+type KeyReader = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+static KEY_STORE: OnceLock<KeyReader> = OnceLock::new();
+static SEEN_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Install the OS key store (Windows Credential Manager).
+pub fn set_key_store(f: KeyReader) {
+    let _ = KEY_STORE.set(f);
+}
+
+fn remember_key(k: &str) {
+    if k.len() >= 8
+        && let Ok(mut seen) = SEEN_KEYS.lock()
+        && !seen.iter().any(|s| s == k)
+    {
+        seen.push(k.to_string());
+    }
+}
+
+/// Remove known keys and key-shaped tokens from text (errors, logs).
+pub fn redact(text: &str) -> String {
+    let mut out = text.to_string();
+    if let Ok(seen) = SEEN_KEYS.lock() {
+        for k in seen.iter() {
+            out = out.replace(k.as_str(), "[key]");
+        }
+    }
+    let re = regex_lite::Regex::new(r"(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|Bearer\s+[A-Za-z0-9._\-]{12,})").unwrap();
+    re.replace_all(&out, "[key]").to_string()
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        data_dir().join("config.json")
+    }
+
+    pub fn load() -> Config {
+        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let p = Self::path();
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&p, serde_json::to_string_pretty(self).unwrap()).map_err(|e| e.to_string())
+    }
+
+    pub fn api_key(&self, vendor: &str) -> Option<String> {
+        let vendor = key_vendor(vendor);
+        if let Some((_, envs)) = KEY_ENVS.iter().find(|(v, _)| *v == vendor) {
+            for e in *envs {
+                if let Ok(v) = std::env::var(e)
+                    && !v.trim().is_empty()
+                {
+                    remember_key(v.trim());
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        let k = KEY_STORE.get().and_then(|f| f(vendor)).filter(|k| !k.trim().is_empty())?;
+        remember_key(k.trim());
+        Some(k.trim().to_string())
+    }
+
+    /// Base URL for a vendor: env `FREEFALL_<VENDOR>_BASE_URL`, then config, then default.
+    /// Plain http is allowed only to this computer.
+    pub fn base_url(&self, vendor: &str) -> Result<String, String> {
+        let env = std::env::var(format!("FREEFALL_{}_BASE_URL", vendor.to_uppercase().replace('-', "_"))).ok();
+        let url = env
+            .or_else(|| self.base_urls.get(vendor).cloned())
+            .or_else(|| default_base_url(vendor).map(String::from))
+            .ok_or_else(|| format!("no base URL for {vendor}"))?;
+        let url = url.trim_end_matches('/').to_string();
+        check_base_url(&url)?;
+        Ok(url)
+    }
+}
+
+pub fn check_base_url(url: &str) -> Result<(), String> {
+    if let Some(rest) = url.strip_prefix("http://") {
+        let host = rest.split(['/', ':']).next().unwrap_or("");
+        let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host.starts_with("127.");
+        if !loopback && std::env::var("FREEFALL_ALLOW_CLEARTEXT_BASE_URL").as_deref() != Ok("1") {
+            return Err(format!("{url} is unencrypted; use https:// or a server on this computer"));
+        }
+        return Ok(());
+    }
+    if url.starts_with("https://") { Ok(()) } else { Err(format!("{url} is not an http(s) URL")) }
+}
+
+/// `%APPDATA%\Freefall` on Windows, `~/.config/freefall-windows` elsewhere.
+/// `FREEFALL_HOME` overrides it (tests, portable installs).
+pub fn data_dir() -> PathBuf {
+    if let Ok(h) = std::env::var("FREEFALL_HOME") {
+        return PathBuf::from(h);
+    }
+    if cfg!(windows)
+        && let Ok(a) = std::env::var("APPDATA")
+    {
+        return PathBuf::from(a).join("Freefall");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".config").join("freefall-windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specs_modes_and_urls() {
+        assert_eq!(split_spec("ollama:qwen3:8b"), ("ollama".into(), "qwen3:8b".into()));
+        assert_eq!(Mode::parse("Dry_Run"), Some(Mode::DryRun));
+        assert!(check_base_url("http://localhost:11434/v1").is_ok());
+        assert!(check_base_url("http://example.com/v1").is_err());
+        assert!(check_base_url("https://example.com/v1").is_ok());
+        let c: Config = serde_json::from_str(r#"{"mode":"drive","max_turns":3}"#).unwrap();
+        assert_eq!(c.mode, Mode::Drive);
+        assert_eq!(c.max_turns, 3);
+        assert_eq!(c.provider, Config::default().provider);
+    }
+
+    #[test]
+    fn redacts_keys() {
+        remember_key("supersecretvalue123");
+        assert_eq!(redact("bad key supersecretvalue123"), "bad key [key]");
+        assert_eq!(redact("Authorization: Bearer abcdefghijklmnop"), "Authorization: [key]");
+        assert_eq!(redact("sk-proj-abcdefghijklmnop1234"), "[key]");
+    }
+}

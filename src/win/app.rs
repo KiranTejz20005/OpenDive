@@ -1,0 +1,354 @@
+//! The tray app: wires the hotkeys, microphone, speech to text, the agent
+//! thread, live mode and the tray menu together. The UI runs on the main
+//! thread; one controller thread owns the state; each task runs on its own
+//! worker thread so Esc twice can always stop it.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use super::audio::Mic;
+use super::computer::WinComputer;
+use super::hook::{self, AGENT_ACTIVE, HookEvent};
+use super::tts::Voice;
+use super::ui::{self, MenuState, TrayCmd};
+use super::{creds, shell};
+use crate::audio::{RATE, get_stt};
+use crate::brain::{Agent, RunResult, Signals, Ui};
+use crate::config::{Config, Mode, data_dir, split_spec};
+use crate::decide::get_decider;
+use crate::live::run_live;
+use crate::providers::get_provider;
+
+enum Event {
+    Tray(TrayCmd),
+    Hook(HookEvent),
+    Request(String),
+    Done(RunResult),
+    LiveEnded,
+}
+
+/// Status on the overlay, replies spoken, confirmations in a Yes/No box.
+pub struct AppUi {
+    voice: Voice,
+    speak: std::sync::atomic::AtomicBool,
+    log: std::sync::Mutex<Option<std::fs::File>>,
+}
+
+impl AppUi {
+    fn new(speak: bool) -> Self {
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("freefall.log")).ok();
+        AppUi { voice: Voice::start(), speak: speak.into(), log: std::sync::Mutex::new(log) }
+    }
+}
+
+impl Ui for AppUi {
+    fn print(&self, line: &str) {
+        ui::overlay_status(line);
+        if let Ok(mut g) = self.log.lock()
+            && let Some(f) = g.as_mut()
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", crate::config::redact(line));
+        }
+    }
+    fn say(&self, text: &str) {
+        ui::overlay_status(text);
+        if self.speak.load(Ordering::SeqCst) {
+            self.voice.say(text);
+        }
+    }
+    fn confirm(&self, what: &str, reason: &str) -> bool {
+        ui::confirm(what, reason)
+    }
+}
+
+struct App {
+    cfg: Config,
+    ui: Arc<AppUi>,
+    signals: Signals,
+    events: Sender<Event>,
+    busy: bool,
+    mic: Option<Mic>,
+    mic_rx: Option<Receiver<Vec<i16>>>,
+    live: Option<(Mic, Signals)>,
+}
+
+impl App {
+    fn menu(&self) {
+        ui::set_menu_state(MenuState { mode: self.cfg.mode, live: self.live.is_some(), speak: self.cfg.speak, private: self.cfg.private_mode });
+    }
+
+    fn save(&self) {
+        if let Err(e) = self.cfg.save() {
+            self.ui.print(&format!("Could not save settings: {e}"));
+        }
+        self.menu();
+    }
+
+    fn request(&mut self, text: String) {
+        if self.busy {
+            self.ui.print("Still working on the last request. Esc twice stops it.");
+            return;
+        }
+        if self.live.is_some() {
+            self.ui.print("Live mode is on; just say it.");
+            return;
+        }
+        self.busy = true;
+        self.signals.reset();
+        let cfg = self.cfg.clone();
+        let ui: Arc<dyn Ui> = self.ui.clone();
+        let signals = self.signals.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = match get_provider(&cfg.provider, &cfg) {
+                Err(e) => RunResult { status: "error".into(), summary: e.clone(), turns: 0, commands: 0, error: Some(e) },
+                Ok(p) => {
+                    let decider = get_decider(&cfg.decider, &cfg).ok();
+                    let mut computer = WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
+                    AGENT_ACTIVE.store(true, Ordering::SeqCst);
+                    let r = Agent::new(cfg, Arc::from(p), decider, &mut computer, ui, signals).run(&text);
+                    AGENT_ACTIVE.store(false, Ordering::SeqCst);
+                    r
+                }
+            };
+            let _ = events.send(Event::Done(result));
+        });
+    }
+
+    fn talk_down(&mut self) {
+        if self.live.is_some() || self.mic.is_some() {
+            return;
+        }
+        if self.busy {
+            // Talking over a running task stops it, like the Mac app.
+            self.signals.request_stop();
+        }
+        self.ui.voice.hush();
+        match Mic::start() {
+            Ok((m, rx)) => {
+                self.mic = Some(m);
+                self.mic_rx = Some(rx);
+                ui::overlay_listening(true);
+            }
+            Err(e) => self.ui.print(&e),
+        }
+    }
+
+    fn talk_up(&mut self) {
+        let (Some(m), Some(rx)) = (self.mic.take(), self.mic_rx.take()) else { return };
+        m.stop();
+        ui::overlay_listening(false);
+        let samples: Vec<i16> = rx.try_iter().flatten().collect();
+        if samples.len() < RATE as usize * 3 / 10 {
+            self.ui.print("Hold Ctrl+Space while you talk.");
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let ui = self.ui.clone();
+        let events = self.events.clone();
+        ui.print("Transcribing…");
+        std::thread::spawn(move || match get_stt(&cfg.stt, &cfg).and_then(|s| s.transcribe(&samples)) {
+            Ok(t) if !t.trim().is_empty() => {
+                let _ = events.send(Event::Request(t.trim().to_string()));
+            }
+            Ok(_) => ui.print("I didn't catch that."),
+            Err(e) => ui.print(&format!("Speech to text failed: {e}")),
+        });
+    }
+
+    fn toggle_live(&mut self) {
+        if let Some((mic, sig)) = self.live.take() {
+            sig.request_stop();
+            mic.stop();
+            ui::overlay_listening(false);
+            self.ui.print("Live mode off.");
+            self.menu();
+            return;
+        }
+        if self.busy {
+            self.ui.print("Finish or stop the current request first.");
+            return;
+        }
+        let stt = match get_stt(&self.cfg.stt, &self.cfg) {
+            Ok(s) => s,
+            Err(e) => return self.ui.print(&format!("Live mode needs speech to text: {e}")),
+        };
+        let provider = match get_provider(&self.cfg.provider, &self.cfg) {
+            Ok(p) => Arc::from(p),
+            Err(e) => return self.ui.print(&e),
+        };
+        let (mic, rx) = match Mic::start() {
+            Ok(x) => x,
+            Err(e) => return self.ui.print(&e),
+        };
+        let sig = Signals::default();
+        let cfg = self.cfg.clone();
+        let ui: Arc<dyn Ui> = self.ui.clone();
+        let decider = get_decider(&cfg.decider, &cfg).ok();
+        let quit = sig.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let mut computer = WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
+            run_live(cfg, rx, stt, provider, decider, &mut computer, ui, quit);
+            let _ = events.send(Event::LiveEnded);
+        });
+        ui::overlay_listening(true);
+        self.live = Some((mic, sig));
+        self.menu();
+    }
+
+    fn set_key(&self) {
+        let ui = self.ui.clone();
+        let vendor_default = split_spec(&self.cfg.provider).0;
+        std::thread::spawn(move || {
+            let Some(vendor) = ui::input_box("Freefall: API key", &format!("Which service? (openai, anthropic, gemini, openrouter). Now using: {vendor_default}"), false) else {
+                return;
+            };
+            let vendor = crate::config::key_vendor(&vendor.to_lowercase()).to_string();
+            let Some(key) = ui::input_box("Freefall: API key", &format!("Paste your {vendor} API key. It is kept in Windows Credential Manager."), true) else {
+                return;
+            };
+            match creds::write(&vendor, &key) {
+                Ok(()) => ui.print(&format!("Saved the {vendor} key in Credential Manager.")),
+                Err(e) => ui.print(&format!("Could not save the key: {e}")),
+            }
+        });
+    }
+
+    fn onboard(&mut self) {
+        if self.cfg.onboarded {
+            return;
+        }
+        ui::info(
+            "Welcome to Freefall",
+            "Freefall lives in the tray (bottom right).\n\n\
+             Hold Ctrl+Space and say what you want, or click the tray icon to type it.\n\
+             Press Esc twice to stop at any time.\n\n\
+             It starts in Dry run: it shows on screen what it would do and never clicks or types.\n\
+             Switch to Drive in the tray menu when you're ready.\n\n\
+             Screenshots of your screen and your request go to the model service you choose.",
+        );
+        let vendor = split_spec(&self.cfg.provider).0;
+        if self.cfg.api_key(&vendor).is_none() && ui::yes_no("Freefall", &format!("Set your {vendor} API key now?")) {
+            let _ = self.events.send(Event::Tray(TrayCmd::SetKey));
+        }
+        self.cfg.onboarded = true;
+        self.save();
+    }
+}
+
+/// Run the tray app until Quit. Returns the process exit code.
+pub fn run(cfg: Config) -> i32 {
+    super::dpi_aware();
+    let (tx, rx) = channel::<Event>();
+    let signals = Signals::default();
+
+    let (tray_tx, tray_rx) = channel::<TrayCmd>();
+    let fwd = tx.clone();
+    std::thread::spawn(move || {
+        for c in tray_rx {
+            if fwd.send(Event::Tray(c)).is_err() {
+                break;
+            }
+        }
+    });
+    let (hook_tx, hook_rx) = channel::<HookEvent>();
+    let fwd = tx.clone();
+    std::thread::spawn(move || {
+        for h in hook_rx {
+            if fwd.send(Event::Hook(h)).is_err() {
+                break;
+            }
+        }
+    });
+    hook::start(signals.clone(), hook_tx);
+
+    let ui = Arc::new(AppUi::new(cfg.speak));
+    let mut app = App { cfg, ui, signals, events: tx, busy: false, mic: None, mic_rx: None, live: None };
+    app.menu();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        app.onboard();
+        app.ui.print("Freefall is ready. Ctrl+Space to talk.");
+        for ev in rx {
+            match ev {
+                Event::Request(t) => {
+                    app.ui.print(&format!("“{t}”"));
+                    app.request(t)
+                }
+                Event::Done(r) => {
+                    app.busy = false;
+                    let line = if r.summary.is_empty() { r.status.clone() } else { r.summary.clone() };
+                    app.ui.print(&line);
+                    ui::overlay_clear();
+                }
+                Event::LiveEnded => {}
+                Event::Hook(HookEvent::TalkDown) => app.talk_down(),
+                Event::Hook(HookEvent::TalkUp) => app.talk_up(),
+                Event::Hook(HookEvent::Stop) | Event::Tray(TrayCmd::Stop) => {
+                    app.signals.request_stop();
+                    app.ui.voice.hush();
+                    ui::overlay_clear();
+                    if app.busy {
+                        app.ui.print("Stopping…");
+                    }
+                }
+                Event::Tray(TrayCmd::Ask) => {
+                    let events = app.events.clone();
+                    std::thread::spawn(move || {
+                        if let Some(t) = ui::input_box("Ask Freefall", "What should I do?", false) {
+                            let _ = events.send(Event::Request(t));
+                        }
+                    });
+                }
+                Event::Tray(TrayCmd::Mode(m)) => {
+                    if m == Mode::Drive && app.cfg.mode != Mode::Drive && !ui::yes_no("Freefall", "Drive mode clicks and types for you. Risky steps still ask first. Switch to Drive?") {
+                        continue;
+                    }
+                    app.cfg.mode = m;
+                    app.save();
+                    app.ui.print(&format!("Mode: {}", m.name()));
+                }
+                Event::Tray(TrayCmd::ToggleLive) => app.toggle_live(),
+                Event::Tray(TrayCmd::ToggleSpeak) => {
+                    app.cfg.speak = !app.cfg.speak;
+                    app.ui.speak.store(app.cfg.speak, Ordering::SeqCst);
+                    app.save();
+                }
+                Event::Tray(TrayCmd::TogglePrivate) => {
+                    app.cfg.private_mode = !app.cfg.private_mode;
+                    app.save();
+                    app.ui.print(if app.cfg.private_mode { "Private mode: only the front window is captured." } else { "Private mode off." });
+                }
+                Event::Tray(TrayCmd::SetKey) => app.set_key(),
+                Event::Tray(TrayCmd::OpenSettings) => {
+                    if !Config::path().exists() {
+                        app.save();
+                    }
+                    shell::open_path(&Config::path().to_string_lossy());
+                }
+                Event::Tray(TrayCmd::OpenLogs) => {
+                    let d = data_dir().join("runs");
+                    let _ = std::fs::create_dir_all(&d);
+                    shell::open_path(&d.to_string_lossy());
+                }
+                Event::Tray(TrayCmd::Quit) => {
+                    app.signals.request_stop();
+                    if let Some((m, s)) = app.live.take() {
+                        s.request_stop();
+                        m.stop();
+                    }
+                    ui::quit_ui();
+                    break;
+                }
+            }
+        }
+    });
+    ui::run_ui(tray_tx);
+    0
+}

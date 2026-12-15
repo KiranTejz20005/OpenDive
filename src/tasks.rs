@@ -25,12 +25,20 @@ pub struct TaskStore {
 
 impl TaskStore {
     pub fn memory() -> Self {
-        TaskStore { next: 1, ..Default::default() }
+        TaskStore {
+            next: 1,
+            ..Default::default()
+        }
     }
 
     pub fn open(path: PathBuf) -> Self {
-        let mut s: TaskStore = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        s.next = s.next.max(s.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1);
+        let mut s: TaskStore = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        s.next = s
+            .next
+            .max(s.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1);
         s.path = Some(path);
         s
     }
@@ -59,7 +67,11 @@ impl TaskStore {
         } else {
             "queued"
         };
-        let t = Task { id: self.next, title: title.into(), status: status.into() };
+        let t = Task {
+            id: self.next,
+            title: title.into(),
+            status: status.into(),
+        };
         self.next += 1;
         self.tasks.push(t.clone());
         self.save();
@@ -79,7 +91,12 @@ impl TaskStore {
     }
 
     pub fn done(&mut self, id: u64) -> bool {
-        let found = self.tasks.iter_mut().find(|t| t.id == id).map(|t| t.status = "done".into()).is_some();
+        let found = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .map(|t| t.status = "done".into())
+            .is_some();
         self.save();
         found
     }
@@ -100,13 +117,26 @@ impl TaskStore {
     /// Notes of the active task (or loose notes).
     pub fn notes_for_active(&self) -> Vec<String> {
         let id = self.active().map(|t| t.id);
-        self.notes.iter().filter(|(t, _)| *t == id || t.is_none()).map(|(_, n)| n.clone()).collect()
+        self.notes
+            .iter()
+            .filter(|(t, _)| *t == id || t.is_none())
+            .map(|(_, n)| n.clone())
+            .collect()
     }
 
     /// `#1 [active] title` lines for the prompt; open tasks only, newest last.
     pub fn summary(&self) -> String {
-        let open: Vec<String> = self.tasks.iter().filter(|t| t.status != "done").map(|t| format!("#{} [{}] {}", t.id, t.status, t.title)).collect();
-        if open.is_empty() { "none".into() } else { open[open.len().saturating_sub(8)..].join("\n") }
+        let open: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|t| t.status != "done")
+            .map(|t| format!("#{} [{}] {}", t.id, t.status, t.title))
+            .collect();
+        if open.is_empty() {
+            "none".into()
+        } else {
+            open[open.len().saturating_sub(8)..].join("\n")
+        }
     }
 }
 

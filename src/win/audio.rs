@@ -7,8 +7,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
-    CALLBACK_NULL, HWAVEIN, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE, waveInAddBuffer, waveInClose, waveInOpen, waveInPrepareHeader, waveInReset,
-    waveInStart, waveInUnprepareHeader,
+    CALLBACK_NULL, HWAVEIN, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
+    waveInAddBuffer, waveInClose, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart,
+    waveInUnprepareHeader,
 };
 use windows::core::PSTR;
 
@@ -43,13 +44,20 @@ impl Mic {
                 };
                 let mut h = HWAVEIN::default();
                 if waveInOpen(Some(&mut h), WAVE_MAPPER, &fmt, None, None, CALLBACK_NULL) != 0 {
-                    let _ = ready_tx.send(Err("no microphone (check Windows privacy settings for microphone access)".into()));
+                    let _ = ready_tx.send(Err(
+                        "no microphone (check Windows privacy settings for microphone access)"
+                            .into(),
+                    ));
                     return;
                 }
                 let mut bufs: Vec<Vec<i16>> = (0..BUFFERS).map(|_| vec![0i16; CHUNK]).collect();
                 let mut hdrs: Vec<WAVEHDR> = bufs
                     .iter_mut()
-                    .map(|b| WAVEHDR { lpData: PSTR(b.as_mut_ptr() as *mut u8), dwBufferLength: (CHUNK * 2) as u32, ..Default::default() })
+                    .map(|b| WAVEHDR {
+                        lpData: PSTR(b.as_mut_ptr() as *mut u8),
+                        dwBufferLength: (CHUNK * 2) as u32,
+                        ..Default::default()
+                    })
                     .collect();
                 let size = size_of::<WAVEHDR>() as u32;
                 for hd in hdrs.iter_mut() {
@@ -85,7 +93,13 @@ impl Mic {
             })
             .map_err(|e| e.to_string())?;
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => Ok((Mic { stop, thread: Some(thread) }, rx)),
+            Ok(Ok(())) => Ok((
+                Mic {
+                    stop,
+                    thread: Some(thread),
+                },
+                rx,
+            )),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("the microphone did not start".into()),
         }

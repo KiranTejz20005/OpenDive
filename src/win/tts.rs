@@ -4,7 +4,9 @@
 use std::sync::mpsc::{Sender, channel};
 
 use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK, SpVoice};
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::core::PCWSTR;
 
 use super::wide;
@@ -25,7 +27,11 @@ impl Voice {
                 for text in rx {
                     let Some(v) = &voice else { continue };
                     let w = wide(text.as_deref().unwrap_or(""));
-                    let _ = v.Speak(PCWSTR(w.as_ptr()), (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32, None);
+                    let _ = v.Speak(
+                        PCWSTR(w.as_ptr()),
+                        (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32,
+                        None,
+                    );
                 }
             })
             .expect("voice thread");

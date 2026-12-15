@@ -14,7 +14,11 @@ pub struct Rgb {
 
 impl Rgb {
     pub fn new(width: usize, height: usize) -> Self {
-        Rgb { width, height, data: vec![0; width * height * 3] }
+        Rgb {
+            width,
+            height,
+            data: vec![0; width * height * 3],
+        }
     }
 
     /// From BGRA rows (what GDI returns), dropping alpha.
@@ -23,7 +27,11 @@ impl Rgb {
         for px in bgra.chunks_exact(4).take(width * height) {
             data.extend_from_slice(&[px[2], px[1], px[0]]);
         }
-        Rgb { width, height, data }
+        Rgb {
+            width,
+            height,
+            data,
+        }
     }
 
     pub fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
@@ -52,7 +60,10 @@ pub fn fit_size(width: usize, height: usize, max_edge: usize) -> (usize, usize) 
         return (width, height);
     }
     let s = max_edge as f64 / long as f64;
-    (((width as f64 * s).round() as usize).max(1), ((height as f64 * s).round() as usize).max(1))
+    (
+        ((width as f64 * s).round() as usize).max(1),
+        ((height as f64 * s).round() as usize).max(1),
+    )
 }
 
 /// Area-average resize (good for downscaling screenshots: text stays legible).
@@ -97,7 +108,10 @@ pub fn downscale(img: &Rgb, max_edge: usize) -> Rgb {
 /// A small gray thumbnail for change detection.
 pub fn thumbnail(img: &Rgb) -> Vec<u8> {
     let t = resize(img, THUMB.0, THUMB.1);
-    t.data.chunks_exact(3).map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8).collect()
+    t.data
+        .chunks_exact(3)
+        .map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8)
+        .collect()
 }
 
 /// Mean absolute difference of two thumbnails, 0..255. None -> 255.
@@ -105,7 +119,13 @@ pub fn diff_score(a: Option<&[u8]>, b: &[u8]) -> f64 {
     match a {
         None => 255.0,
         Some(a) if a.len() != b.len() => 255.0,
-        Some(a) => a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as f64).sum::<f64>() / b.len() as f64,
+        Some(a) => {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as f64)
+                .sum::<f64>()
+                / b.len() as f64
+        }
     }
 }
 
@@ -120,7 +140,12 @@ pub struct ChangeGate {
 
 impl ChangeGate {
     pub fn new(threshold: f64, heartbeat_s: f64) -> Self {
-        ChangeGate { threshold, heartbeat_s, last: None, last_t: None }
+        ChangeGate {
+            threshold,
+            heartbeat_s,
+            last: None,
+            last_t: None,
+        }
     }
 
     /// (keep, changed, score)
@@ -141,8 +166,13 @@ impl ChangeGate {
 pub fn encode_jpeg(img: &Rgb, quality: u8) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    enc.encode(&img.data, img.width as u16, img.height as u16, jpeg_encoder::ColorType::Rgb)
-        .map_err(|e| format!("jpeg: {e}"))?;
+    enc.encode(
+        &img.data,
+        img.width as u16,
+        img.height as u16,
+        jpeg_encoder::ColorType::Rgb,
+    )
+    .map_err(|e| format!("jpeg: {e}"))?;
     Ok(out)
 }
 
@@ -151,11 +181,21 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 pub fn base64(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -239,7 +279,10 @@ mod tests {
         assert_eq!(fit_size(2560, 1440, 1280), (1280, 720));
         assert_eq!(fit_size(800, 600, 1280), (800, 600));
         let mut img = Rgb::new(4, 2);
-        img.data.iter_mut().enumerate().for_each(|(i, v)| *v = if (i / 3) % 2 == 0 { 0 } else { 200 });
+        img.data
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, v)| *v = if (i / 3) % 2 == 0 { 0 } else { 200 });
         let small = resize(&img, 2, 1);
         assert_eq!(small.data, vec![100, 100, 100, 100, 100, 100]);
         assert_eq!(img.crop(1, 0, 10, 10).width, 3);
@@ -270,7 +313,15 @@ mod tests {
 
     #[test]
     fn frame_mapping() {
-        let f = Frame { seq: 1, t: 0.0, width: 1280, height: 720, jpeg: Arc::new(vec![]), region: [1920, 0, 2560, 1440], display: "1".into() };
+        let f = Frame {
+            seq: 1,
+            t: 0.0,
+            width: 1280,
+            height: 720,
+            jpeg: Arc::new(vec![]),
+            region: [1920, 0, 2560, 1440],
+            display: "1".into(),
+        };
         assert_eq!(f.to_screen(0, 0), (1921, 1));
         assert_eq!(f.to_screen(640, 360), (1920 + 1281, 721));
         assert_eq!(f.from_screen(1920 + 1280, 720), Some((640, 360)));

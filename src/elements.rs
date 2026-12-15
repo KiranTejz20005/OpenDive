@@ -33,7 +33,10 @@ pub struct Element {
 impl Element {
     /// The visible name: title, label, placeholder, then id.
     pub fn name(&self) -> String {
-        for v in [&self.title, &self.label, &self.placeholder, &self.id].into_iter().flatten() {
+        for v in [&self.title, &self.label, &self.placeholder, &self.id]
+            .into_iter()
+            .flatten()
+        {
             if !v.trim().is_empty() {
                 return v.trim().to_string();
             }
@@ -48,7 +51,10 @@ impl Element {
 
 /// One printable line of text, capped; None when empty.
 pub fn clean_text(v: &str) -> Option<String> {
-    let s: String = v.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let s: String = v
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let s: String = s.chars().take(MAX_TEXT).collect();
     (!s.is_empty()).then_some(s)
@@ -74,8 +80,19 @@ impl ElementTable {
         });
         els.sort_by_key(|e| !e.enabled); // stable: keeps reading order
         let truncated = els.len() > MAX_ELEMENTS;
-        let elements = els.into_iter().take(MAX_ELEMENTS).enumerate().map(|(i, e)| (i as u32 + 1, e)).collect();
-        ElementTable { table, width, height, elements, truncated }
+        let elements = els
+            .into_iter()
+            .take(MAX_ELEMENTS)
+            .enumerate()
+            .map(|(i, e)| (i as u32 + 1, e))
+            .collect();
+        ElementTable {
+            table,
+            width,
+            height,
+            elements,
+            truncated,
+        }
     }
 
     pub fn get(&self, n: u32) -> Option<&Element> {
@@ -103,13 +120,21 @@ impl ElementTable {
             let name = el.name();
             let mut line = format!("#{n} {}", el.role);
             if !name.is_empty() {
-                line += &format!(" {}", crate::commands::quote(&name.chars().take(PROMPT_VALUE_CHARS).collect::<String>()));
+                line += &format!(
+                    " {}",
+                    crate::commands::quote(
+                        &name.chars().take(PROMPT_VALUE_CHARS).collect::<String>()
+                    )
+                );
             }
             if let Some(v) = &el.value
                 && !v.is_empty()
                 && *v != name
             {
-                line += &format!(" = {}", crate::commands::quote(&v.chars().take(PROMPT_VALUE_CHARS).collect::<String>()));
+                line += &format!(
+                    " = {}",
+                    crate::commands::quote(&v.chars().take(PROMPT_VALUE_CHARS).collect::<String>())
+                );
             }
             if !el.enabled {
                 line += " (disabled)";
@@ -130,12 +155,19 @@ impl ElementTable {
             let mut s = if name.is_empty() {
                 el.role.clone()
             } else {
-                format!("{} {}", el.role, crate::commands::quote(&name.chars().take(40).collect::<String>()))
+                format!(
+                    "{} {}",
+                    el.role,
+                    crate::commands::quote(&name.chars().take(40).collect::<String>())
+                )
             };
             if let Some(v) = &el.value
                 && *v != name
             {
-                s += &format!(" = {}", crate::commands::quote(&v.chars().take(PROMPT_VALUE_CHARS).collect::<String>()));
+                s += &format!(
+                    " = {}",
+                    crate::commands::quote(&v.chars().take(PROMPT_VALUE_CHARS).collect::<String>())
+                );
             }
             parts.push(s);
         }
@@ -148,7 +180,16 @@ mod tests {
     use super::*;
 
     fn el(role: &str, name: &str, x: i32, y: i32, enabled: bool) -> Element {
-        Element { role: role.into(), title: Some(name.into()), enabled, x, y, w: 20, h: 10, ..Default::default() }
+        Element {
+            role: role.into(),
+            title: Some(name.into()),
+            enabled,
+            x,
+            y,
+            w: 20,
+            h: 10,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -157,11 +198,21 @@ mod tests {
             "t1".into(),
             200,
             100,
-            vec![el("button", "Off", 0, 0, false), el("button", "OK", 10, 10, true), el("link", "Away", 500, 10, true)],
+            vec![
+                el("button", "Off", 0, 0, false),
+                el("button", "OK", 10, 10, true),
+                el("link", "Away", 500, 10, true),
+            ],
         );
         assert_eq!(t.len(), 2, "off-frame element dropped");
         assert_eq!(t.get(1).unwrap().name(), "OK", "enabled first");
-        assert_eq!(t.lines(false), vec!["#1 button \"OK\" @20,15", "#2 button \"Off\" (disabled) @10,5"]);
+        assert_eq!(
+            t.lines(false),
+            vec![
+                "#1 button \"OK\" @20,15",
+                "#2 button \"Off\" (disabled) @10,5"
+            ]
+        );
         assert_eq!(t.lines(true)[0], "#1 button \"OK\" @100,150");
         assert!(t.state_text(10).contains("button \"OK\""));
         assert_eq!(clean_text("  a\n\tb  ").as_deref(), Some("a b"));

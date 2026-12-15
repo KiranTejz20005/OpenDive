@@ -40,8 +40,16 @@ impl AppUi {
     fn new(speak: bool) -> Self {
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("opendive.log")).ok();
-        AppUi { voice: Voice::start(), speak: speak.into(), log: std::sync::Mutex::new(log) }
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("opendive.log"))
+            .ok();
+        AppUi {
+            voice: Voice::start(),
+            speak: speak.into(),
+            log: std::sync::Mutex::new(log),
+        }
     }
 }
 
@@ -79,7 +87,12 @@ struct App {
 
 impl App {
     fn menu(&self) {
-        ui::set_menu_state(MenuState { mode: self.cfg.mode, live: self.live.is_some(), speak: self.cfg.speak, private: self.cfg.private_mode });
+        ui::set_menu_state(MenuState {
+            mode: self.cfg.mode,
+            live: self.live.is_some(),
+            speak: self.cfg.speak,
+            private: self.cfg.private_mode,
+        });
     }
 
     fn save(&self) {
@@ -91,7 +104,8 @@ impl App {
 
     fn request(&mut self, text: String) {
         if self.busy {
-            self.ui.print("Still working on the last request. Esc twice stops it.");
+            self.ui
+                .print("Still working on the last request. Esc twice stops it.");
             return;
         }
         if self.live.is_some() {
@@ -106,12 +120,20 @@ impl App {
         let events = self.events.clone();
         std::thread::spawn(move || {
             let result = match get_provider(&cfg.provider, &cfg) {
-                Err(e) => RunResult { status: "error".into(), summary: e.clone(), turns: 0, commands: 0, error: Some(e) },
+                Err(e) => RunResult {
+                    status: "error".into(),
+                    summary: e.clone(),
+                    turns: 0,
+                    commands: 0,
+                    error: Some(e),
+                },
                 Ok(p) => {
                     let decider = get_decider(&cfg.decider, &cfg).ok();
-                    let mut computer = WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
+                    let mut computer =
+                        WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
                     AGENT_ACTIVE.store(true, Ordering::SeqCst);
-                    let r = Agent::new(cfg, Arc::from(p), decider, &mut computer, ui, signals).run(&text);
+                    let r = Agent::new(cfg, Arc::from(p), decider, &mut computer, ui, signals)
+                        .run(&text);
                     AGENT_ACTIVE.store(false, Ordering::SeqCst);
                     r
                 }
@@ -140,7 +162,9 @@ impl App {
     }
 
     fn talk_up(&mut self) {
-        let (Some(m), Some(rx)) = (self.mic.take(), self.mic_rx.take()) else { return };
+        let (Some(m), Some(rx)) = (self.mic.take(), self.mic_rx.take()) else {
+            return;
+        };
         m.stop();
         ui::overlay_listening(false);
         let samples: Vec<i16> = rx.try_iter().flatten().collect();
@@ -152,12 +176,14 @@ impl App {
         let ui = self.ui.clone();
         let events = self.events.clone();
         ui.print("Transcribing…");
-        std::thread::spawn(move || match get_stt(&cfg.stt, &cfg).and_then(|s| s.transcribe(&samples)) {
-            Ok(t) if !t.trim().is_empty() => {
-                let _ = events.send(Event::Request(t.trim().to_string()));
+        std::thread::spawn(move || {
+            match get_stt(&cfg.stt, &cfg).and_then(|s| s.transcribe(&samples)) {
+                Ok(t) if !t.trim().is_empty() => {
+                    let _ = events.send(Event::Request(t.trim().to_string()));
+                }
+                Ok(_) => ui.print("I didn't catch that."),
+                Err(e) => ui.print(&format!("Speech to text failed: {e}")),
             }
-            Ok(_) => ui.print("I didn't catch that."),
-            Err(e) => ui.print(&format!("Speech to text failed: {e}")),
         });
     }
 
@@ -176,7 +202,11 @@ impl App {
         }
         let stt = match get_stt(&self.cfg.stt, &self.cfg) {
             Ok(s) => s,
-            Err(e) => return self.ui.print(&format!("Live mode needs speech to text: {e}")),
+            Err(e) => {
+                return self
+                    .ui
+                    .print(&format!("Live mode needs speech to text: {e}"));
+            }
         };
         let provider = match get_provider(&self.cfg.provider, &self.cfg) {
             Ok(p) => Arc::from(p),
@@ -193,7 +223,8 @@ impl App {
         let quit = sig.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let mut computer = WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
+            let mut computer =
+                WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
             run_live(cfg, rx, stt, provider, decider, &mut computer, ui, quit);
             let _ = events.send(Event::LiveEnded);
         });
@@ -206,11 +237,21 @@ impl App {
         let ui = self.ui.clone();
         let vendor_default = split_spec(&self.cfg.provider).0;
         std::thread::spawn(move || {
-            let Some(vendor) = ui::input_box("OpenDive: API key", &format!("Which service? (openai, anthropic, gemini, openrouter). Now using: {vendor_default}"), false) else {
+            let Some(vendor) = ui::input_box(
+                "OpenDive: API key",
+                &format!(
+                    "Which service? (openai, anthropic, gemini, openrouter). Now using: {vendor_default}"
+                ),
+                false,
+            ) else {
                 return;
             };
             let vendor = crate::config::key_vendor(&vendor.to_lowercase()).to_string();
-            let Some(key) = ui::input_box("OpenDive: API key", &format!("Paste your {vendor} API key. It is kept in Windows Credential Manager."), true) else {
+            let Some(key) = ui::input_box(
+                "OpenDive: API key",
+                &format!("Paste your {vendor} API key. It is kept in Windows Credential Manager."),
+                true,
+            ) else {
                 return;
             };
             match creds::write(&vendor, &key) {
@@ -234,7 +275,9 @@ impl App {
              Screenshots of your screen and your request go to the model service you choose.",
         );
         let vendor = split_spec(&self.cfg.provider).0;
-        if self.cfg.api_key(&vendor).is_none() && ui::yes_no("OpenDive", &format!("Set your {vendor} API key now?")) {
+        if self.cfg.api_key(&vendor).is_none()
+            && ui::yes_no("OpenDive", &format!("Set your {vendor} API key now?"))
+        {
             let _ = self.events.send(Event::Tray(TrayCmd::SetKey));
         }
         self.cfg.onboarded = true;
@@ -269,7 +312,16 @@ pub fn run(cfg: Config) -> i32 {
     let hook_ok = hook::start(signals.clone(), hook_tx);
 
     let ui = Arc::new(AppUi::new(cfg.speak));
-    let mut app = App { cfg, ui, signals, events: tx, busy: false, mic: None, mic_rx: None, live: None };
+    let mut app = App {
+        cfg,
+        ui,
+        signals,
+        events: tx,
+        busy: false,
+        mic: None,
+        mic_rx: None,
+        live: None,
+    };
     app.menu();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
@@ -286,7 +338,11 @@ pub fn run(cfg: Config) -> i32 {
                 }
                 Event::Done(r) => {
                     app.busy = false;
-                    let line = if r.summary.is_empty() { r.status.clone() } else { r.summary.clone() };
+                    let line = if r.summary.is_empty() {
+                        r.status.clone()
+                    } else {
+                        r.summary.clone()
+                    };
                     app.ui.print(&line);
                     ui::overlay_clear();
                 }
@@ -310,7 +366,13 @@ pub fn run(cfg: Config) -> i32 {
                     });
                 }
                 Event::Tray(TrayCmd::Mode(m)) => {
-                    if m == Mode::Drive && app.cfg.mode != Mode::Drive && !ui::yes_no("OpenDive", "Drive mode clicks and types for you. Risky steps still ask first. Switch to Drive?") {
+                    if m == Mode::Drive
+                        && app.cfg.mode != Mode::Drive
+                        && !ui::yes_no(
+                            "OpenDive",
+                            "Drive mode clicks and types for you. Risky steps still ask first. Switch to Drive?",
+                        )
+                    {
                         continue;
                     }
                     app.cfg.mode = m;
@@ -326,7 +388,11 @@ pub fn run(cfg: Config) -> i32 {
                 Event::Tray(TrayCmd::TogglePrivate) => {
                     app.cfg.private_mode = !app.cfg.private_mode;
                     app.save();
-                    app.ui.print(if app.cfg.private_mode { "Private mode: only the front window is captured." } else { "Private mode off." });
+                    app.ui.print(if app.cfg.private_mode {
+                        "Private mode: only the front window is captured."
+                    } else {
+                        "Private mode off."
+                    });
                 }
                 Event::Tray(TrayCmd::SetKey) => app.set_key(),
                 Event::Tray(TrayCmd::OpenSettings) => {

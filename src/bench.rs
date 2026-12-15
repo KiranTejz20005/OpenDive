@@ -42,10 +42,17 @@ impl Bench {
             format!("JPEG size: {:.0} KB", self.jpeg_kb),
         ];
         if let Some(t) = self.first_token_ms {
-            out.push(format!("model first token: {t:.0} ms, whole reply {:.0} ms", self.total_ms.unwrap_or(0.0)));
+            out.push(format!(
+                "model first token: {t:.0} ms, whole reply {:.0} ms",
+                self.total_ms.unwrap_or(0.0)
+            ));
         }
         if !self.failed.is_empty() {
-            out.push(format!("failed screenshots: {} ({})", self.failed.len(), self.failed.join("; ")));
+            out.push(format!(
+                "failed screenshots: {} ({})",
+                self.failed.len(),
+                self.failed.join("; ")
+            ));
         }
         if let Some(e) = &self.error {
             out.push(format!("model call failed: {e}"));
@@ -54,7 +61,12 @@ impl Bench {
     }
 }
 
-pub fn run(cfg: &Config, computer: &mut dyn Computer, frames: usize, provider: Option<&dyn Provider>) -> Result<Bench, String> {
+pub fn run(
+    cfg: &Config,
+    computer: &mut dyn Computer,
+    frames: usize,
+    provider: Option<&dyn Provider>,
+) -> Result<Bench, String> {
     let mut b = Bench::default();
     let mut last = None;
     for i in 0..frames.max(1) {

@@ -1,9 +1,9 @@
 //! `opendive` with no arguments starts the tray app. Subcommands are for
 //! the terminal, scripts and other agents; see `opendive help`.
 
-use std::io::Read;
 #[cfg(windows)]
 use std::io::BufRead;
+use std::io::Read;
 use std::sync::Arc;
 
 use opendive::brain::{Agent, Signals, TerminalUi, Ui};
@@ -56,7 +56,11 @@ fn make_computer(cfg: &Config, fake: bool) -> Box<dyn Computer> {
     #[cfg(windows)]
     if !fake {
         opendive::win::dpi_aware();
-        return Box::new(opendive::win::computer::WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold));
+        return Box::new(opendive::win::computer::WinComputer::new(
+            cfg.private_mode,
+            cfg.elements,
+            cfg.change_threshold,
+        ));
     }
     let _ = (cfg, fake);
     Box::new(FakeComputer::default())
@@ -67,7 +71,10 @@ fn flag(args: &[String], name: &str) -> bool {
 }
 
 fn opt(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
 }
 
 fn positional(args: &[String]) -> Vec<String> {
@@ -119,13 +126,17 @@ fn run_task(mut cfg: Config, args: &[String]) -> i32 {
         }
     };
     let decider = get_decider(&cfg.decider, &cfg).ok();
-    let ui: Arc<dyn Ui> = Arc::new(TerminalUi { ask: flag(args, "--yes") || cfg.confirmations });
+    let ui: Arc<dyn Ui> = Arc::new(TerminalUi {
+        ask: flag(args, "--yes") || cfg.confirmations,
+    });
     let signals = Signals::default();
     #[cfg(windows)]
     if !fake {
         let (tx, _rx) = std::sync::mpsc::channel();
         if !opendive::win::hook::start(signals.clone(), tx) {
-            eprintln!("warning: Windows refused the keyboard hook, so Esc twice can't stop this run and no input will be sent");
+            eprintln!(
+                "warning: Windows refused the keyboard hook, so Esc twice can't stop this run and no input will be sent"
+            );
         }
         opendive::win::hook::AGENT_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
         std::mem::forget(_rx);
@@ -146,7 +157,15 @@ fn demo(mut cfg: Config) -> i32 {
     println!("Demo: the built-in demo model plans a dry run on a blank fake screen.\n");
     let mut computer = FakeComputer::default();
     let provider = Arc::from(get_provider("fake:demo", &cfg).unwrap());
-    let r = Agent::new(cfg, provider, None, &mut computer, Arc::new(TerminalUi { ask: false }), Signals::default()).run("open notepad and type hello");
+    let r = Agent::new(
+        cfg,
+        provider,
+        None,
+        &mut computer,
+        Arc::new(TerminalUi { ask: false }),
+        Signals::default(),
+    )
+    .run("open notepad and type hello");
     println!("\n{}: {}", r.status, r.summary);
     0
 }
@@ -154,8 +173,17 @@ fn demo(mut cfg: Config) -> i32 {
 fn doctor(cfg: &Config) -> i32 {
     println!("Settings: {}", Config::path().display());
     println!("Data folder: {}", data_dir().display());
-    println!("Mode: {}  Provider: {}  Speech to text: {}  Risk check: {}", cfg.mode.name(), cfg.provider, cfg.stt, cfg.decider);
-    let mut vendors: Vec<String> = ["openai", "anthropic", "gemini", "openrouter"].iter().map(|s| s.to_string()).collect();
+    println!(
+        "Mode: {}  Provider: {}  Speech to text: {}  Risk check: {}",
+        cfg.mode.name(),
+        cfg.provider,
+        cfg.stt,
+        cfg.decider
+    );
+    let mut vendors: Vec<String> = ["openai", "anthropic", "gemini", "openrouter"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     for spec in [&cfg.provider, &cfg.stt, &cfg.decider] {
         let v = split_spec(spec).0;
         if !vendors.contains(&v) {
@@ -168,7 +196,15 @@ fn doctor(cfg: &Config) -> i32 {
     }
     #[cfg(windows)]
     for m in opendive::win::capture::monitors() {
-        println!("  screen {}: {}x{} at ({}, {}){}", m.index, m.rect[2], m.rect[3], m.rect[0], m.rect[1], if m.primary { " (main)" } else { "" });
+        println!(
+            "  screen {}: {}x{} at ({}, {}){}",
+            m.index,
+            m.rect[2],
+            m.rect[3],
+            m.rect[0],
+            m.rect[1],
+            if m.primary { " (main)" } else { "" }
+        );
     }
     match get_provider(&cfg.provider, cfg) {
         Ok(p) => println!("Provider ready: {}", p.name()),
@@ -203,7 +239,14 @@ fn key(args: &[String]) -> i32 {
                     }
                 }
             }
-            "delete" => println!("{}", if creds::delete(&vendor) { "Deleted." } else { "No key was stored." }),
+            "delete" => println!(
+                "{}",
+                if creds::delete(&vendor) {
+                    "Deleted."
+                } else {
+                    "No key was stored."
+                }
+            ),
             _ => {
                 eprintln!("use set or delete");
                 return 2;
@@ -214,7 +257,9 @@ fn key(args: &[String]) -> i32 {
     #[cfg(not(windows))]
     {
         let _ = op;
-        eprintln!("Credential Manager is Windows only; set the {vendor} key in an environment variable instead.");
+        eprintln!(
+            "Credential Manager is Windows only; set the {vendor} key in an environment variable instead."
+        );
         1
     }
 }
@@ -236,7 +281,10 @@ fn mcp(cfg: Config) -> i32 {
 }
 
 fn bench(cfg: Config, args: &[String]) -> i32 {
-    let n = positional(args).first().and_then(|s| s.parse().ok()).unwrap_or(10);
+    let n = positional(args)
+        .first()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
     let fake = flag(args, "--fake") || !cfg!(windows);
     let mut computer = make_computer(&cfg, fake);
     let provider = if flag(args, "--model") {
@@ -266,7 +314,10 @@ fn bench(cfg: Config, args: &[String]) -> i32 {
 
 fn replay(args: &[String]) -> i32 {
     let Some(path) = args.first() else {
-        eprintln!("opendive replay FILE.jsonl   (runs are saved in {})", data_dir().join("runs").display());
+        eprintln!(
+            "opendive replay FILE.jsonl   (runs are saved in {})",
+            data_dir().join("runs").display()
+        );
         return 2;
     };
     let mut s = String::new();
@@ -332,7 +383,9 @@ fn live(cfg: Config) -> i32 {
         });
         let decider = get_decider(&cfg.decider, &cfg).ok();
         let mut computer = make_computer(&cfg, false);
-        let ui: Arc<dyn Ui> = Arc::new(TerminalUi { ask: cfg.confirmations });
+        let ui: Arc<dyn Ui> = Arc::new(TerminalUi {
+            ask: cfg.confirmations,
+        });
         opendive::live::run_live(cfg, rx, stt, provider, decider, computer.as_mut(), ui, quit);
         0
     }
@@ -375,7 +428,11 @@ fn main() {
             if !Config::path().exists() {
                 let _ = cfg.save();
             }
-            println!("{}\n{}", Config::path().display(), serde_json::to_string_pretty(&cfg).unwrap_or_default());
+            println!(
+                "{}\n{}",
+                Config::path().display(),
+                serde_json::to_string_pretty(&cfg).unwrap_or_default()
+            );
             0
         }
         "help" | "--help" | "-h" => {

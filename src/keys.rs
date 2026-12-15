@@ -10,34 +10,162 @@
 /// Canonical key names. Order does not matter.
 pub const KEYS: &[&str] = &[
     // letters and digits
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u",
-    "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
     // punctuation
-    "=", "+", "-", "]", "[", "'", ";", "\\", ",", "/", ".", "`",
+    "=",
+    "+",
+    "-",
+    "]",
+    "[",
+    "'",
+    ";",
+    "\\",
+    ",",
+    "/",
+    ".",
+    "`",
     // named
-    "return", "tab", "space", "backspace", "escape", "forwarddelete", "home", "end", "pageup", "pagedown",
-    "left", "right", "down", "up", "help", "capslock", "insert", "printscreen", "f1", "f2", "f3", "f4", "f5",
-    "f6", "f7", "f8", "f9", "f10", "f11", "f12", "volumeup", "volumedown", "mute", "apps",
+    "return",
+    "tab",
+    "space",
+    "backspace",
+    "escape",
+    "forwarddelete",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "left",
+    "right",
+    "down",
+    "up",
+    "help",
+    "capslock",
+    "insert",
+    "printscreen",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+    "volumeup",
+    "volumedown",
+    "mute",
+    "apps",
     // modifiers
-    "cmd", "shift", "option", "control", "rightcmd", "rightshift", "rightoption", "rightcontrol",
+    "cmd",
+    "shift",
+    "option",
+    "control",
+    "rightcmd",
+    "rightshift",
+    "rightoption",
+    "rightcontrol",
 ];
 
-pub const MODIFIERS: &[&str] =
-    &["cmd", "shift", "option", "control", "rightcmd", "rightshift", "rightoption", "rightcontrol"];
+pub const MODIFIERS: &[&str] = &[
+    "cmd",
+    "shift",
+    "option",
+    "control",
+    "rightcmd",
+    "rightshift",
+    "rightoption",
+    "rightcontrol",
+];
 
 const ALIASES: &[(&str, &str)] = &[
-    ("command", "cmd"), ("meta", "cmd"), ("super", "cmd"), ("win", "cmd"), ("windows", "cmd"), ("⌘", "cmd"),
-    ("rightwin", "rightcmd"), ("rightalt", "rightoption"), ("rightctrl", "rightcontrol"),
-    ("alt", "option"), ("opt", "option"), ("⌥", "option"), ("ctrl", "control"), ("ctl", "control"),
-    ("⌃", "control"), ("⇧", "shift"), ("enter", "return"), ("ret", "return"), ("↩", "return"),
-    ("esc", "escape"), ("bksp", "backspace"), ("back", "backspace"),
+    ("command", "cmd"),
+    ("meta", "cmd"),
+    ("super", "cmd"),
+    ("win", "cmd"),
+    ("windows", "cmd"),
+    ("⌘", "cmd"),
+    ("rightwin", "rightcmd"),
+    ("rightalt", "rightoption"),
+    ("rightctrl", "rightcontrol"),
+    ("alt", "option"),
+    ("opt", "option"),
+    ("⌥", "option"),
+    ("ctrl", "control"),
+    ("ctl", "control"),
+    ("⌃", "control"),
+    ("⇧", "shift"),
+    ("enter", "return"),
+    ("ret", "return"),
+    ("↩", "return"),
+    ("esc", "escape"),
+    ("bksp", "backspace"),
+    ("back", "backspace"),
     // On Windows the key labelled Delete deletes forward.
-    ("delete", "forwarddelete"), ("del", "forwarddelete"), ("ins", "insert"), ("prtsc", "printscreen"),
-    ("pgup", "pageup"), ("pgdn", "pagedown"), ("page_up", "pageup"), ("page_down", "pagedown"),
-    ("arrowleft", "left"), ("arrowright", "right"), ("arrowup", "up"), ("arrowdown", "down"),
-    ("spacebar", "space"), ("minus", "-"), ("equal", "="), ("equals", "="), ("comma", ","),
-    ("period", "."), ("slash", "/"), ("backslash", "\\"), ("semicolon", ";"), ("quote", "'"),
-    ("backtick", "`"), ("grave", "`"), ("plus", "+"), ("menu", "apps"),
+    ("delete", "forwarddelete"),
+    ("del", "forwarddelete"),
+    ("ins", "insert"),
+    ("prtsc", "printscreen"),
+    ("pgup", "pageup"),
+    ("pgdn", "pagedown"),
+    ("page_up", "pageup"),
+    ("page_down", "pagedown"),
+    ("arrowleft", "left"),
+    ("arrowright", "right"),
+    ("arrowup", "up"),
+    ("arrowdown", "down"),
+    ("spacebar", "space"),
+    ("minus", "-"),
+    ("equal", "="),
+    ("equals", "="),
+    ("comma", ","),
+    ("period", "."),
+    ("slash", "/"),
+    ("backslash", "\\"),
+    ("semicolon", ";"),
+    ("quote", "'"),
+    ("backtick", "`"),
+    ("grave", "`"),
+    ("plus", "+"),
+    ("menu", "apps"),
 ];
 
 /// The canonical name of `name`, or None when unknown.
@@ -49,7 +177,11 @@ pub fn normalize_key(name: &str) -> Option<String> {
     if KEYS.contains(&k.as_str()) {
         return Some(k);
     }
-    let k = ALIASES.iter().find(|(a, _)| *a == k).map(|(_, c)| c.to_string()).unwrap_or(k);
+    let k = ALIASES
+        .iter()
+        .find(|(a, _)| *a == k)
+        .map(|(_, c)| c.to_string())
+        .unwrap_or(k);
     KEYS.contains(&k.as_str()).then_some(k)
 }
 
@@ -59,7 +191,11 @@ pub fn is_modifier(key: &str) -> bool {
 
 /// `"ctrl+shift+t"` -> `["control", "shift", "t"]`; None when any key is unknown.
 pub fn parse_combo(combo: &str) -> Option<Vec<String>> {
-    let text: String = combo.trim().chars().filter(|c| !c.is_whitespace()).collect();
+    let text: String = combo
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     if text == "+" || text.is_empty() {
         return None;
     }
@@ -129,10 +265,15 @@ pub fn virtual_key(key: &str) -> Option<u16> {
         "\\" => 0xDC,
         "]" => 0xDD,
         "'" => 0xDE,
-        k if k.len() >= 2 && k.starts_with('f') && k[1..].parse::<u16>().is_ok_and(|n| (1..=12).contains(&n)) => {
+        k if k.len() >= 2
+            && k.starts_with('f')
+            && k[1..].parse::<u16>().is_ok_and(|n| (1..=12).contains(&n)) =>
+        {
             0x70 + k[1..].parse::<u16>().unwrap() - 1
         }
-        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase() as u16,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+            k.as_bytes()[0].to_ascii_uppercase() as u16
+        }
         _ => return None,
     };
     Some(vk)
@@ -142,8 +283,24 @@ pub fn virtual_key(key: &str) -> Option<u16> {
 pub fn is_extended(key: &str) -> bool {
     matches!(
         key,
-        "pageup" | "pagedown" | "end" | "home" | "left" | "up" | "right" | "down" | "insert" | "forwarddelete"
-            | "cmd" | "rightcmd" | "apps" | "rightcontrol" | "rightoption" | "mute" | "volumedown" | "volumeup"
+        "pageup"
+            | "pagedown"
+            | "end"
+            | "home"
+            | "left"
+            | "up"
+            | "right"
+            | "down"
+            | "insert"
+            | "forwarddelete"
+            | "cmd"
+            | "rightcmd"
+            | "apps"
+            | "rightcontrol"
+            | "rightoption"
+            | "mute"
+            | "volumedown"
+            | "volumeup"
             | "printscreen"
     )
 }
@@ -180,7 +337,10 @@ mod tests {
         assert_eq!(normalize_key("Delete").as_deref(), Some("forwarddelete"));
         assert_eq!(normalize_key("backspace").as_deref(), Some("backspace"));
         assert_eq!(normalize_key("hyper"), None);
-        assert_eq!(parse_combo("ctrl+shift+t").unwrap(), vec!["control", "shift", "t"]);
+        assert_eq!(
+            parse_combo("ctrl+shift+t").unwrap(),
+            vec!["control", "shift", "t"]
+        );
         assert_eq!(parse_combo("ctrl++").unwrap(), vec!["control", "+"]);
         assert_eq!(parse_combo("ctrl+"), None);
         assert_eq!(parse_combo("+"), None);

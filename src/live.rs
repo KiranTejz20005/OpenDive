@@ -26,7 +26,16 @@ pub enum Heard {
     Request(String),
 }
 
-const STOP_WORDS: &[&str] = &["stop", "opendive stop", "stop opendive", "open dive stop", "stop open dive", "cancel", "never mind", "nevermind"];
+const STOP_WORDS: &[&str] = &[
+    "stop",
+    "opendive stop",
+    "stop opendive",
+    "open dive stop",
+    "stop open dive",
+    "cancel",
+    "never mind",
+    "nevermind",
+];
 /// Ways speech to text writes the wake word, longest first.
 const WAKE: &[&str] = &["hey opendive", "hey open dive", "opendive", "open dive"];
 
@@ -45,7 +54,11 @@ pub fn classify(text: &str, wake_word: bool) -> Heard {
     }
     if !named {
         // Without a wake word, only what reads as a request runs.
-        let p = LocalDecider.decide(&[addressed_to_agent()], t, &[]).ok().and_then(|a| a[0].probability).unwrap_or(0.0);
+        let p = LocalDecider
+            .decide(&[addressed_to_agent()], t, &[])
+            .ok()
+            .and_then(|a| a[0].probability)
+            .unwrap_or(0.0);
         if p < 0.5 {
             return Heard::Ignore;
         }
@@ -58,7 +71,11 @@ pub fn classify(text: &str, wake_word: bool) -> Heard {
         }
     }
     let req = req.trim_start_matches([',', ' ', ':']).trim().to_string();
-    if req.is_empty() { Heard::Ignore } else { Heard::Request(req) }
+    if req.is_empty() {
+        Heard::Ignore
+    } else {
+        Heard::Request(req)
+    }
 }
 
 /// Runs until `signals.stop` is set by the caller and `chunks` closes.
@@ -79,9 +96,20 @@ pub fn run_live(
     ui.print(&format!(
         "Live mode: listening ({}). {}",
         cfg.mode.name(),
-        if cfg.live_wake_word { "Start with \"OpenDive\"." } else { "Just say what you want." }
+        if cfg.live_wake_word {
+            "Start with \"OpenDive\"."
+        } else {
+            "Just say what you want."
+        }
     ));
-    let mut agent = Agent::new(cfg.clone(), provider, decider, computer, ui.clone(), task_signals.clone());
+    let mut agent = Agent::new(
+        cfg.clone(),
+        provider,
+        decider,
+        computer,
+        ui.clone(),
+        task_signals.clone(),
+    );
     loop {
         if quit.stopped() {
             break;
@@ -92,7 +120,9 @@ pub fn run_live(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         for ev in vad.feed(&pcm) {
-            let VadEvent::End(utterance) = ev else { continue };
+            let VadEvent::End(utterance) = ev else {
+                continue;
+            };
             if utterance.len() < 4000 {
                 continue; // under a quarter second: a click or a cough
             }
@@ -117,7 +147,10 @@ pub fn run_live(
                     let msg = match r.status.as_str() {
                         "done" | "asked" => r.summary.clone(),
                         "stopped" => "Stopped.".into(),
-                        s => format!("I could not finish ({s}). {}", r.error.clone().unwrap_or_default()),
+                        s => format!(
+                            "I could not finish ({s}). {}",
+                            r.error.clone().unwrap_or_default()
+                        ),
                     };
                     if r.status != "asked" && !msg.is_empty() {
                         ui.say(&msg);
@@ -140,10 +173,19 @@ mod tests {
 
     #[test]
     fn classifies() {
-        assert_eq!(classify("OpenDive, open notepad.", true), Heard::Request("open notepad".into()));
-        assert_eq!(classify("hey open dive scroll down", true), Heard::Request("scroll down".into()));
+        assert_eq!(
+            classify("OpenDive, open notepad.", true),
+            Heard::Request("open notepad".into())
+        );
+        assert_eq!(
+            classify("hey open dive scroll down", true),
+            Heard::Request("scroll down".into())
+        );
         assert_eq!(classify("open notepad", true), Heard::Ignore);
-        assert_eq!(classify("open notepad", false), Heard::Request("open notepad".into()));
+        assert_eq!(
+            classify("open notepad", false),
+            Heard::Request("open notepad".into())
+        );
         assert_eq!(classify("I had lunch", false), Heard::Ignore);
         assert_eq!(classify("Stop.", true), Heard::Stop);
         assert_eq!(classify("", false), Heard::Ignore);

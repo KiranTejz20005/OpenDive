@@ -56,7 +56,12 @@ fn clean(text: &str) -> String {
     static POLITE: OnceLock<Regex> = OnceLock::new();
     static PLEASE: OnceLock<Regex> = OnceLock::new();
     let s = text.trim().replace('\u{2019}', "'");
-    let s = re(&POLITE, r"(?i)^(?:please\s+|(?:hey\s+)?open\s?dive[,\s]+|can you\s+|could you\s+)+").replace(&s, "").to_string();
+    let s = re(
+        &POLITE,
+        r"(?i)^(?:please\s+|(?:hey\s+)?open\s?dive[,\s]+|can you\s+|could you\s+)+",
+    )
+    .replace(&s, "")
+    .to_string();
     let s = re(&PLEASE, r"(?i)\s+please$").replace(&s, "").to_string();
     s.trim_end_matches([' ', '.', '!']).trim().to_string()
 }
@@ -101,7 +106,11 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
                 rest.to_string()
             }
         };
-        if body.is_empty() || body.chars().count() > MAX_TYPE_CHARS || body.contains('\n') || !printable(&body) {
+        if body.is_empty()
+            || body.chars().count() > MAX_TYPE_CHARS
+            || body.contains('\n')
+            || !printable(&body)
+        {
             return None;
         }
         return Some(Intent::Type(body));
@@ -112,9 +121,18 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
         static APP: OnceLock<Regex> = OnceLock::new();
         static FOLDER: OnceLock<Regex> = OnceLock::new();
         static NAME: OnceLock<Regex> = OnceLock::new();
-        let name = re(&THE, r"(?i)^(the|my)\s+").replace(rest, "").trim().to_string();
-        let name = re(&APP, r"(?i)\s+(app|application)$").replace(&name, "").trim().to_string();
-        let name = re(&FOLDER, r"(?i)\s+folder$").replace(&name, "").trim().to_string();
+        let name = re(&THE, r"(?i)^(the|my)\s+")
+            .replace(rest, "")
+            .trim()
+            .to_string();
+        let name = re(&APP, r"(?i)\s+(app|application)$")
+            .replace(&name, "")
+            .trim()
+            .to_string();
+        let name = re(&FOLDER, r"(?i)\s+folder$")
+            .replace(&name, "")
+            .trim()
+            .to_string();
         let lower = name.to_lowercase();
         if name.is_empty()
             || name.chars().count() > MAX_OPEN_CHARS
@@ -122,7 +140,17 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
             || !re(&NAME, r"^[\w .'&+~/-]+$").is_match(&name)
             || article(&name)
             || tasky(&name)
-            || ["tab", "window", "it", "this", "that", "up", "a new tab", "new tab"].contains(&lower.as_str())
+            || [
+                "tab",
+                "window",
+                "it",
+                "this",
+                "that",
+                "up",
+                "a new tab",
+                "new tab",
+            ]
+            .contains(&lower.as_str())
         {
             return None;
         }
@@ -151,8 +179,17 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
     }
 
     static TAB: OnceLock<Regex> = OnceLock::new();
-    if let Some(m) = re(&TAB, r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$").captures(&low) {
-        let keys: &[&str] = if &m[1] == "next" { &["control", "tab"] } else { &["control", "shift", "tab"] };
+    if let Some(m) = re(
+        &TAB,
+        r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$",
+    )
+    .captures(&low)
+    {
+        let keys: &[&str] = if &m[1] == "next" {
+            &["control", "tab"]
+        } else {
+            &["control", "shift", "tab"]
+        };
         return Some(Intent::Press(keys.iter().map(|s| s.to_string()).collect()));
     }
 
@@ -166,8 +203,14 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
         static THE: OnceLock<Regex> = OnceLock::new();
         static KEY: OnceLock<Regex> = OnceLock::new();
         let chord = re(&THE, r"(?i)^(the\s+)").replace(rest, "").to_string();
-        let chord = re(&KEY, r"(?i)\s+(key|keys)$").replace(&chord, "").trim().to_string();
-        let words: Vec<&str> = chord.split(|c: char| c == '+' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+        let chord = re(&KEY, r"(?i)\s+(key|keys)$")
+            .replace(&chord, "")
+            .trim()
+            .to_string();
+        let words: Vec<&str> = chord
+            .split(|c: char| c == '+' || c.is_whitespace())
+            .filter(|w| !w.is_empty())
+            .collect();
         if words.is_empty() || words.len() > 5 {
             return None;
         }
@@ -175,12 +218,26 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
     }
 
     static CLICK: OnceLock<Regex> = OnceLock::new();
-    if let Some(m) = re(&CLICK, r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$").captures(&low) {
+    if let Some(m) = re(
+        &CLICK,
+        r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$",
+    )
+    .captures(&low)
+    {
         let word: String = m[1].chars().filter(|c| *c != '-' && *c != ' ').collect();
         return Some(match word.as_str() {
-            "doubleclick" => Intent::Click { right: false, count: 2 },
-            "rightclick" => Intent::Click { right: true, count: 1 },
-            _ => Intent::Click { right: false, count: 1 },
+            "doubleclick" => Intent::Click {
+                right: false,
+                count: 2,
+            },
+            "rightclick" => Intent::Click {
+                right: true,
+                count: 1,
+            },
+            _ => Intent::Click {
+                right: false,
+                count: 1,
+            },
         });
     }
 
@@ -209,7 +266,12 @@ fn scaled(v: i64, k: f64) -> i64 {
 
 /// Command lines for `intent` on a `width` x `height` frame. `pointer` is the
 /// user's pointer in frame pixels (None when unknown or off the frame).
-pub fn plan(intent: &Intent, width: i64, height: i64, pointer: Option<(i64, i64)>) -> Result<Vec<String>, String> {
+pub fn plan(
+    intent: &Intent,
+    width: i64,
+    height: i64,
+    pointer: Option<(i64, i64)>,
+) -> Result<Vec<String>, String> {
     if width <= 0 || height <= 0 {
         return Err("no screen frame yet".into());
     }
@@ -217,7 +279,11 @@ pub fn plan(intent: &Intent, width: i64, height: i64, pointer: Option<(i64, i64)
     let (x, y) = pointer.unwrap_or((width / 2, height / 2));
     Ok(match intent {
         Intent::Scroll { dy } => vec![format!("scroll {x} {y} 0 {dy}")],
-        Intent::Repeat { dx, dy, scale } => vec![format!("scroll {x} {y} {} {}", scaled(*dx, *scale), scaled(*dy, *scale))],
+        Intent::Repeat { dx, dy, scale } => vec![format!(
+            "scroll {x} {y} {} {}",
+            scaled(*dx, *scale),
+            scaled(*dy, *scale)
+        )],
         Intent::Press(keys) => vec![format!("press {}", keys.join("+"))],
         Intent::Type(t) => vec![format!("type {}", quote(t))],
         Intent::Open(n) => vec![format!("open {}", quote(n))],
@@ -228,7 +294,10 @@ pub fn plan(intent: &Intent, width: i64, height: i64, pointer: Option<(i64, i64)
             if *count == 2 {
                 vec![format!("double {x} {y}")]
             } else {
-                vec![format!("click {x} {y}{}", if *right { " right" } else { "" })]
+                vec![format!(
+                    "click {x} {y}{}",
+                    if *right { " right" } else { "" }
+                )]
             }
         }
     })
@@ -245,18 +314,51 @@ mod tests {
     #[test]
     fn matches_simple_phrases() {
         assert_eq!(m("open Notepad"), Some(Intent::Open("Notepad".into())));
-        assert_eq!(m("please open the Downloads folder."), Some(Intent::Open("Downloads".into())));
+        assert_eq!(
+            m("please open the Downloads folder."),
+            Some(Intent::Open("Downloads".into()))
+        );
         assert_eq!(m("scroll down"), Some(Intent::Scroll { dy: 360 }));
         assert_eq!(m("scroll up 5 times"), Some(Intent::Scroll { dy: -600 }));
         assert_eq!(m("scroll down a lot"), Some(Intent::Scroll { dy: 960 }));
-        assert_eq!(m("next tab"), Some(Intent::Press(vec!["control".into(), "tab".into()])));
-        assert_eq!(m("zoom in"), Some(Intent::Press(vec!["control".into(), "=".into()])));
-        assert_eq!(m("press ctrl t"), Some(Intent::Press(vec!["control".into(), "t".into()])));
-        assert_eq!(m("press the enter key"), Some(Intent::Press(vec!["return".into()])));
-        assert_eq!(m("double click"), Some(Intent::Click { right: false, count: 2 }));
-        assert_eq!(m("right-click here"), Some(Intent::Click { right: true, count: 1 }));
-        assert_eq!(m("type hello world"), Some(Intent::Type("hello world".into())));
-        assert_eq!(m("type \"a reply to Anna\""), Some(Intent::Type("a reply to Anna".into())));
+        assert_eq!(
+            m("next tab"),
+            Some(Intent::Press(vec!["control".into(), "tab".into()]))
+        );
+        assert_eq!(
+            m("zoom in"),
+            Some(Intent::Press(vec!["control".into(), "=".into()]))
+        );
+        assert_eq!(
+            m("press ctrl t"),
+            Some(Intent::Press(vec!["control".into(), "t".into()]))
+        );
+        assert_eq!(
+            m("press the enter key"),
+            Some(Intent::Press(vec!["return".into()]))
+        );
+        assert_eq!(
+            m("double click"),
+            Some(Intent::Click {
+                right: false,
+                count: 2
+            })
+        );
+        assert_eq!(
+            m("right-click here"),
+            Some(Intent::Click {
+                right: true,
+                count: 1
+            })
+        );
+        assert_eq!(
+            m("type hello world"),
+            Some(Intent::Type("hello world".into()))
+        );
+        assert_eq!(
+            m("type \"a reply to Anna\""),
+            Some(Intent::Type("a reply to Anna".into()))
+        );
     }
 
     #[test]
@@ -272,11 +374,51 @@ mod tests {
     #[test]
     fn repeat_and_plans() {
         let r = matches("a little more", Some((10.0, 0, 360)), 12.0).unwrap();
-        assert_eq!(r, Intent::Repeat { dx: 0, dy: 360, scale: 0.5 });
-        assert_eq!(plan(&r, 100, 100, None).unwrap(), vec!["scroll 50 50 0 180"]);
-        assert_eq!(matches("again", Some((10.0, 0, 360)), 30.0), None, "too late");
-        assert_eq!(plan(&Intent::Click { right: true, count: 1 }, 100, 100, Some((5, 6))).unwrap(), vec!["click 5 6 right"]);
-        assert!(plan(&Intent::Click { right: false, count: 1 }, 100, 100, Some((500, 6))).is_err());
-        assert_eq!(plan(&Intent::Type("x\"y".into()), 10, 10, None).unwrap(), vec!["type \"x\\\"y\""]);
+        assert_eq!(
+            r,
+            Intent::Repeat {
+                dx: 0,
+                dy: 360,
+                scale: 0.5
+            }
+        );
+        assert_eq!(
+            plan(&r, 100, 100, None).unwrap(),
+            vec!["scroll 50 50 0 180"]
+        );
+        assert_eq!(
+            matches("again", Some((10.0, 0, 360)), 30.0),
+            None,
+            "too late"
+        );
+        assert_eq!(
+            plan(
+                &Intent::Click {
+                    right: true,
+                    count: 1
+                },
+                100,
+                100,
+                Some((5, 6))
+            )
+            .unwrap(),
+            vec!["click 5 6 right"]
+        );
+        assert!(
+            plan(
+                &Intent::Click {
+                    right: false,
+                    count: 1
+                },
+                100,
+                100,
+                Some((500, 6))
+            )
+            .is_err()
+        );
+        assert_eq!(
+            plan(&Intent::Type("x\"y".into()), 10, 10, None).unwrap(),
+            vec!["type \"x\\\"y\""]
+        );
     }
 }

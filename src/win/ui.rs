@@ -8,12 +8,16 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, Ellipse, EndPaint, FillRect, GetStockObject, GetTextExtentPoint32W, HGDIOBJ, InvalidateRect,
-    LineTo, MoveToEx, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Polygon, Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    BeginPaint, CreatePen, CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, Ellipse, EndPaint,
+    FillRect, GetStockObject, GetTextExtentPoint32W, HGDIOBJ, InvalidateRect, LineTo, MoveToEx,
+    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Polygon, Rectangle, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
@@ -23,10 +27,29 @@ use crate::config::Mode;
 /// A drawing on the overlay, in screen pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
-    Dot { x: i32, y: i32, label: String },
-    Circle { x: i32, y: i32, r: i32 },
-    Rect { x: i32, y: i32, w: i32, h: i32, label: String },
-    Arrow { x1: i32, y1: i32, x2: i32, y2: i32 },
+    Dot {
+        x: i32,
+        y: i32,
+        label: String,
+    },
+    Circle {
+        x: i32,
+        y: i32,
+        r: i32,
+    },
+    Rect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        label: String,
+    },
+    Arrow {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+    },
 }
 
 #[derive(Default)]
@@ -63,7 +86,12 @@ pub struct MenuState {
 static OVERLAY: Mutex<Option<OverlayState>> = Mutex::new(None);
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static MENU: Mutex<MenuState> = Mutex::new(MenuState { mode: Mode::DryRun, live: false, speak: true, private: false });
+static MENU: Mutex<MenuState> = Mutex::new(MenuState {
+    mode: Mode::DryRun,
+    live: false,
+    speak: true,
+    private: false,
+});
 static EVENTS: OnceLock<Mutex<Sender<TrayCmd>>> = OnceLock::new();
 
 const WM_REDRAW: u32 = WM_APP + 1;
@@ -127,10 +155,17 @@ fn send(cmd: TrayCmd) {
 
 /// Ask before a risky step. Defaults to No.
 pub fn confirm(what: &str, reason: &str) -> bool {
-    let text = wide(&format!("OpenDive wants to:\n\n{what}\n\nWhy it asks: {reason}\n\nRun it?"));
+    let text = wide(&format!(
+        "OpenDive wants to:\n\n{what}\n\nWhy it asks: {reason}\n\nRun it?"
+    ));
     let title = wide("OpenDive: confirm");
     let r = unsafe {
-        MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND)
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
     };
     r == IDYES
 }
@@ -139,14 +174,26 @@ pub fn info(title: &str, text: &str) {
     let t = wide(text);
     let ti = wide(title);
     unsafe {
-        MessageBoxW(None, PCWSTR(t.as_ptr()), PCWSTR(ti.as_ptr()), MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+        MessageBoxW(
+            None,
+            PCWSTR(t.as_ptr()),
+            PCWSTR(ti.as_ptr()),
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+        );
     }
 }
 
 pub fn yes_no(title: &str, text: &str) -> bool {
     let t = wide(text);
     let ti = wide(title);
-    unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), PCWSTR(ti.as_ptr()), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES }
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(t.as_ptr()),
+            PCWSTR(ti.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        ) == IDYES
+    }
 }
 
 fn register(class: &str, proc_: WNDPROC) -> Vec<u16> {
@@ -171,7 +218,12 @@ fn virtual_screen() -> RECT {
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        RECT { left: x, top: y, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+        RECT {
+            left: x,
+            top: y,
+            right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
     }
 }
 
@@ -197,7 +249,12 @@ fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         let key = CreateSolidBrush(KEY);
-        let full = RECT { left: 0, top: 0, right: vs.right - vs.left, bottom: vs.bottom - vs.top };
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: vs.right - vs.left,
+            bottom: vs.bottom - vs.top,
+        };
         FillRect(hdc, &full, key);
         let pen = CreatePen(PS_SOLID, 4, ORANGE);
         let old_pen = SelectObject(hdc, pen.into());
@@ -231,7 +288,10 @@ fn paint(hwnd: HWND) {
                     let _ = MoveToEx(hdc, a, b, None);
                     let _ = LineTo(hdc, c, d);
                     let ang = ((d - b) as f64).atan2((c - a) as f64);
-                    let head = |da: f64| POINT { x: c - (16.0 * (ang + da).cos()) as i32, y: d - (16.0 * (ang + da).sin()) as i32 };
+                    let head = |da: f64| POINT {
+                        x: c - (16.0 * (ang + da).cos()) as i32,
+                        y: d - (16.0 * (ang + da).sin()) as i32,
+                    };
                     let pts = [POINT { x: c, y: d }, head(0.45), head(-0.45)];
                     let fill = CreateSolidBrush(ORANGE);
                     let ob = SelectObject(hdc, fill.into());
@@ -242,7 +302,13 @@ fn paint(hwnd: HWND) {
             }
         }
         if !status.is_empty() || listening {
-            let line = if listening && status.is_empty() { "Listening…".to_string() } else if listening { format!("● {status}") } else { status };
+            let line = if listening && status.is_empty() {
+                "Listening…".to_string()
+            } else if listening {
+                format!("● {status}")
+            } else {
+                status
+            };
             let w: Vec<u16> = line.encode_utf16().collect();
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &w, &mut sz);
@@ -278,7 +344,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_REDRAW => {
             unsafe {
                 let vs = virtual_screen();
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), vs.left, vs.top, vs.right - vs.left, vs.bottom - vs.top, SWP_NOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    vs.left,
+                    vs.top,
+                    vs.right - vs.left,
+                    vs.bottom - vs.top,
+                    SWP_NOACTIVATE,
+                );
                 let _ = InvalidateRect(Some(hwnd), None, true);
             }
             LRESULT(0)
@@ -322,7 +396,11 @@ fn create_overlay() {
 /// Append a line to the app log (for problems with no window to show them in).
 fn log_line(line: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::data_dir().join("opendive.log")) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::config::data_dir().join("opendive.log"))
+    {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -332,7 +410,14 @@ fn app_icon() -> HICON {
     unsafe {
         let module = GetModuleHandleW(None).unwrap_or_default();
         let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
-        match LoadImageW(Some(module.into()), PCWSTR(std::ptr::without_provenance(1)) /* MAKEINTRESOURCE(1) */, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR) {
+        match LoadImageW(
+            Some(module.into()),
+            PCWSTR(std::ptr::without_provenance(1)), /* MAKEINTRESOURCE(1) */
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        ) {
             Ok(h) if !h.is_invalid() => HICON(h.0),
             _ => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
         }
@@ -340,7 +425,12 @@ fn app_icon() -> HICON {
 }
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = app_icon();
@@ -353,25 +443,49 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 
 fn append(menu: HMENU, id: usize, label: &str, checked: bool) {
     let w = wide(label);
-    let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let flags = if checked {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
     unsafe {
         let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
     }
 }
 
 fn show_menu(hwnd: HWND) {
-    let st = MENU.lock().map(|g| *g).unwrap_or(MenuState { mode: Mode::DryRun, live: false, speak: true, private: false });
+    let st = MENU.lock().map(|g| *g).unwrap_or(MenuState {
+        mode: Mode::DryRun,
+        live: false,
+        speak: true,
+        private: false,
+    });
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let Ok(modes) = CreatePopupMenu() else { return };
-        append(modes, 10, "Dry run (show, don't act)", st.mode == Mode::DryRun);
+        append(
+            modes,
+            10,
+            "Dry run (show, don't act)",
+            st.mode == Mode::DryRun,
+        );
         append(modes, 11, "Drive (act for me)", st.mode == Mode::Drive);
         append(modes, 12, "Guide (point, I click)", st.mode == Mode::Guide);
-        append(modes, 13, "Background (keys only)", st.mode == Mode::Background);
+        append(
+            modes,
+            13,
+            "Background (keys only)",
+            st.mode == Mode::Background,
+        );
         append(menu, 1, "Ask OpenDive…", false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let label = wide(&format!("Mode: {}", st.mode.name()));
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, modes.0 as usize, PCWSTR(label.as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP | MF_STRING,
+            modes.0 as usize,
+            PCWSTR(label.as_ptr()),
+        );
         append(menu, 20, "Live mode (always listening)", st.live);
         append(menu, 21, "Speak replies", st.speak);
         append(menu, 22, "Private mode (front window only)", st.private);
@@ -385,7 +499,16 @@ fn show_menu(hwnd: HWND) {
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(hwnd);
-        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0;
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            p.x,
+            p.y,
+            None,
+            hwnd,
+            None,
+        )
+        .0;
         let _ = DestroyMenu(menu);
         let cmd = match id {
             1 => Some(TrayCmd::Ask),
@@ -445,7 +568,20 @@ pub fn run_ui(events: Sender<TrayCmd>) {
     unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();
         let title = wide("OpenDive");
-        let h = match CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(inst.into()), None) {
+        let h = match CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(inst.into()),
+            None,
+        ) {
             Ok(h) => h,
             Err(e) => {
                 log_line(&format!("tray window failed: {e}"));
@@ -499,7 +635,15 @@ unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
-fn child(parent: HWND, class: &str, text: &str, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, rect: (i32, i32, i32, i32), id: i32) -> HWND {
+fn child(
+    parent: HWND,
+    class: &str,
+    text: &str,
+    style: WINDOW_STYLE,
+    ex: WINDOW_EX_STYLE,
+    rect: (i32, i32, i32, i32),
+    id: i32,
+) -> HWND {
     let c = wide(class);
     let t = wide(text);
     unsafe {
@@ -518,7 +662,12 @@ fn child(parent: HWND, class: &str, text: &str, style: WINDOW_STYLE, ex: WINDOW_
             None,
         )
         .unwrap_or_default();
-        SendMessageW(h, WM_SETFONT, Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)), Some(LPARAM(1)));
+        SendMessageW(
+            h,
+            WM_SETFONT,
+            Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
+            Some(LPARAM(1)),
+        );
         h
     }
 }
@@ -547,19 +696,53 @@ pub fn input_box(title: &str, prompt: &str, secret: bool) -> Option<String> {
             None,
         )
         .ok()?;
-        child(hwnd, "STATIC", prompt, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (14, 12, w - 40, 20), -1);
+        child(
+            hwnd,
+            "STATIC",
+            prompt,
+            WINDOW_STYLE(0),
+            WINDOW_EX_STYLE(0),
+            (14, 12, w - 40, 20),
+            -1,
+        );
         let mut es = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         if secret {
             es |= WINDOW_STYLE(ES_PASSWORD as u32);
         }
-        let edit = child(hwnd, "EDIT", "", es, WS_EX_CLIENTEDGE, (14, 38, w - 44, 26), 100);
-        child(hwnd, "BUTTON", "OK", WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), (w - 210, 76, 84, 28), IDOK.0);
-        child(hwnd, "BUTTON", "Cancel", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), (w - 116, 76, 84, 28), IDCANCEL.0);
+        let edit = child(
+            hwnd,
+            "EDIT",
+            "",
+            es,
+            WS_EX_CLIENTEDGE,
+            (14, 38, w - 44, 26),
+            100,
+        );
+        child(
+            hwnd,
+            "BUTTON",
+            "OK",
+            WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            WINDOW_EX_STYLE(0),
+            (w - 210, 76, 84, 28),
+            IDOK.0,
+        );
+        child(
+            hwnd,
+            "BUTTON",
+            "Cancel",
+            WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            WINDOW_EX_STYLE(0),
+            (w - 116, 76, 84, 28),
+            IDCANCEL.0,
+        );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(edit));
         let mut msg = MSG::default();
-        while GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0
+            && GetMessageW(&mut msg, None, 0, 0).as_bool()
+        {
             if !IsDialogMessageW(hwnd, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);

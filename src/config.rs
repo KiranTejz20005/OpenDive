@@ -212,6 +212,8 @@ pub fn redact(text: &str) -> String {
                 r(r#"(?i)\b((?:x[_-]goog[_-]api[_-]key|x[_-]api[_-]key|x[_-]auth[_-]token|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?secret)["']?\s*[:=]\s*["']?)[^\s"',;&]{6,}"#),
                 "${1}[key]",
             ),
+            // Credentials in a URL, a proxy's included: scheme://user:pass@host.
+            (r(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:"']+:[^\s/@"']+@"#), "${1}[key]@"),
             // Secrets in URL parameters.
             (r(r#"(?i)([?&](?:key|api[_-]?key|apikey|token|access[_-]?token|secret)=)[^&\s"'#]{6,}"#), "${1}[key]"),
             // Key-shaped tokens anywhere.
@@ -234,14 +236,23 @@ impl Config {
     /// defaults are used; the error says what was wrong.
     pub fn load_checked() -> (Config, Option<String>) {
         let path = Self::path();
-        let Ok(text) = std::fs::read_to_string(&path) else { return (Config::default(), None) };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return (Config::default(), None);
+        };
         // Windows PowerShell 5 writes UTF-8 with a byte-order mark (upstream #299).
         match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
             Ok(c) => (c, None),
             Err(e) => {
                 let bad = path.with_extension("json.bad");
                 let _ = std::fs::rename(&path, &bad);
-                (Config::default(), Some(format!("{} could not be read ({e}); it was moved to {} and the defaults are in use", path.display(), bad.display())))
+                (
+                    Config::default(),
+                    Some(format!(
+                        "{} could not be read ({e}); it was moved to {} and the defaults are in use",
+                        path.display(),
+                        bad.display()
+                    )),
+                )
             }
         }
     }
@@ -274,7 +285,10 @@ impl Config {
                 }
             }
         }
-        let k = KEY_STORE.get().and_then(|f| f(vendor)).filter(|k| !k.trim().is_empty())?;
+        let k = KEY_STORE
+            .get()
+            .and_then(|f| f(vendor))
+            .filter(|k| !k.trim().is_empty())?;
         remember_key(k.trim());
         Some(k.trim().to_string())
     }
@@ -282,7 +296,11 @@ impl Config {
     /// Base URL for a vendor: env `OPENDIVE_<VENDOR>_BASE_URL`, then config, then default.
     /// Plain http is allowed only to this computer.
     pub fn base_url(&self, vendor: &str) -> Result<String, String> {
-        let env = std::env::var(format!("OPENDIVE_{}_BASE_URL", vendor.to_uppercase().replace('-', "_"))).ok();
+        let env = std::env::var(format!(
+            "OPENDIVE_{}_BASE_URL",
+            vendor.to_uppercase().replace('-', "_")
+        ))
+        .ok();
         let url = env
             .or_else(|| self.base_urls.get(vendor).cloned())
             .or_else(|| default_base_url(vendor).map(String::from))
@@ -295,12 +313,20 @@ impl Config {
 
 pub fn check_base_url(url: &str) -> Result<(), String> {
     if url.starts_with("http://") {
-        if !crate::http::is_loopback(url) && std::env::var("OPENDIVE_ALLOW_CLEARTEXT_BASE_URL").as_deref() != Ok("1") {
-            return Err(format!("{url} is unencrypted; use https:// or a server on this computer"));
+        if !crate::http::is_loopback(url)
+            && std::env::var("OPENDIVE_ALLOW_CLEARTEXT_BASE_URL").as_deref() != Ok("1")
+        {
+            return Err(format!(
+                "{url} is unencrypted; use https:// or a server on this computer"
+            ));
         }
         return Ok(());
     }
-    if url.starts_with("https://") { Ok(()) } else { Err(format!("{url} is not an http(s) URL")) }
+    if url.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(format!("{url} is not an http(s) URL"))
+    }
 }
 
 /// `%APPDATA%\OpenDive` on Windows, `~/.config/opendive` elsewhere.
@@ -324,7 +350,10 @@ mod tests {
 
     #[test]
     fn specs_modes_and_urls() {
-        assert_eq!(split_spec("ollama:qwen3:8b"), ("ollama".into(), "qwen3:8b".into()));
+        assert_eq!(
+            split_spec("ollama:qwen3:8b"),
+            ("ollama".into(), "qwen3:8b".into())
+        );
         assert_eq!(Mode::parse("Dry_Run"), Some(Mode::DryRun));
         assert!(check_base_url("http://localhost:11434/v1").is_ok());
         assert!(check_base_url("http://[::1]:8080/v1").is_ok());
@@ -343,12 +372,39 @@ mod tests {
     fn redacts_keys() {
         remember_key("supersecretvalue123");
         assert_eq!(redact("bad key supersecretvalue123"), "bad key [key]");
-        assert_eq!(redact("Authorization: Bearer abcdefghijklmnop"), "Authorization: Bearer [key]");
+        assert_eq!(
+            redact("Authorization: Bearer abcdefghijklmnop"),
+            "Authorization: Bearer [key]"
+        );
         assert_eq!(redact("sk-proj-abcdefghijklmnop1234"), "[key]");
-        assert_eq!(redact("authorization: Token abc123def456"), "authorization: Token [key]");
-        assert_eq!(redact(r#"{"x-api-key": "ant-0123456789", "model": "m"}"#), r#"{"x-api-key": "[key]", "model": "m"}"#);
-        assert_eq!(redact("GET /v1/models?key=zzzz1111yyyy&alt=sse"), "GET /v1/models?key=[key]&alt=sse");
-        assert_eq!(redact("client_secret=hunter2hunter2 at 10:20:30"), "client_secret=[key] at 10:20:30");
-        assert_eq!(redact("turn 3 at 2026-12-15T10:20:30Z: key press"), "turn 3 at 2026-12-15T10:20:30Z: key press");
+        assert_eq!(
+            redact("authorization: Token abc123def456"),
+            "authorization: Token [key]"
+        );
+        assert_eq!(
+            redact(r#"{"x-api-key": "ant-0123456789", "model": "m"}"#),
+            r#"{"x-api-key": "[key]", "model": "m"}"#
+        );
+        assert_eq!(
+            redact("GET /v1/models?key=zzzz1111yyyy&alt=sse"),
+            "GET /v1/models?key=[key]&alt=sse"
+        );
+        assert_eq!(
+            redact("client_secret=hunter2hunter2 at 10:20:30"),
+            "client_secret=[key] at 10:20:30"
+        );
+        assert_eq!(
+            redact("proxy http://bob:hunter22@10.0.0.1:8080 refused"),
+            "proxy http://[key]@10.0.0.1:8080 refused"
+        );
+        assert_eq!(redact("socks5://u:p@h:1080"), "socks5://[key]@h:1080");
+        assert_eq!(
+            redact("see https://example.com/a@b"),
+            "see https://example.com/a@b"
+        );
+        assert_eq!(
+            redact("turn 3 at 2026-12-15T10:20:30Z: key press"),
+            "turn 3 at 2026-12-15T10:20:30Z: key press"
+        );
     }
 }

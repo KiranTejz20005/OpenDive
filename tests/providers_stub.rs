@@ -18,7 +18,10 @@ struct Seen {
 
 impl Seen {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -52,10 +55,19 @@ fn stub(status: u16, content_type: &str, body: String) -> (String, Receiver<Seen
         }
         let mut b = vec![0u8; len];
         r.read_exact(&mut b).unwrap();
-        tx.send(Seen { path, headers, body: String::from_utf8_lossy(&b).into_owned() }).unwrap();
+        tx.send(Seen {
+            path,
+            headers,
+            body: String::from_utf8_lossy(&b).into_owned(),
+        })
+        .unwrap();
         let mut s = s;
         let reason = if status == 200 { "OK" } else { "Error" };
-        let _ = write!(s, "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let _ = write!(
+            s,
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
     });
     (format!("http://127.0.0.1:{port}"), rx)
 }
@@ -65,18 +77,32 @@ fn sse(events: &[&str]) -> String {
 }
 
 /// Runs one provider against a stub; returns (streamed text or error, request).
-fn run(vendor: &str, spec: &str, status: u16, ct: &str, body: String) -> (Result<String, String>, Seen) {
+fn run(
+    vendor: &str,
+    spec: &str,
+    status: u16,
+    ct: &str,
+    body: String,
+) -> (Result<String, String>, Seen) {
     let (base, rx) = stub(status, ct, body);
-    let env = format!("OPENDIVE_{}_BASE_URL", vendor.to_uppercase().replace('-', "_"));
+    let env = format!(
+        "OPENDIVE_{}_BASE_URL",
+        vendor.to_uppercase().replace('-', "_")
+    );
     unsafe { std::env::set_var(&env, &base) };
     let cfg = Config::default();
     let p = get_provider(spec, &cfg).unwrap();
     let mut out = String::new();
     let res = p
-        .stream(&[Message::system("sys"), Message::user("open notepad")], &[], 200, &mut |t| {
-            out.push_str(t);
-            true
-        })
+        .stream(
+            &[Message::system("sys"), Message::user("open notepad")],
+            &[],
+            200,
+            &mut |t| {
+                out.push_str(t);
+                true
+            },
+        )
         .map(|_| out);
     unsafe { std::env::remove_var(&env) };
     (res, rx.recv().unwrap())
@@ -154,7 +180,12 @@ fn providers_against_stub_servers() {
         ]),
     );
     assert_eq!(r.unwrap(), "scroll 500 400 0 300\ndone");
-    assert!(seen.path.starts_with("/models/gemini-test:streamGenerateContent"), "{}", seen.path);
+    assert!(
+        seen.path
+            .starts_with("/models/gemini-test:streamGenerateContent"),
+        "{}",
+        seen.path
+    );
     assert_eq!(seen.header("x-goog-api-key"), Some("AIza-test"));
 
     // OpenRouter (OpenAI-compatible chat completions).
@@ -179,19 +210,32 @@ fn providers_against_stub_servers() {
         "ollama:llava",
         200,
         "text/event-stream",
-        sse(&[r#"{"choices":[{"delta":{"content":"wait 500"}}]}"#, "[DONE]"]),
+        sse(&[
+            r#"{"choices":[{"delta":{"content":"wait 500"}}]}"#,
+            "[DONE]",
+        ]),
     );
     assert_eq!(r.unwrap(), "wait 500");
     assert_eq!(seen.header("authorization"), None);
 
     // HTTP errors come back as errors, without the key.
-    let (r, _) = run("openai", "openai:gpt-test", 401, "application/json", r#"{"error":{"message":"bad key sk-test-openai"}}"#.into());
+    let (r, _) = run(
+        "openai",
+        "openai:gpt-test",
+        401,
+        "application/json",
+        r#"{"error":{"message":"bad key sk-test-openai"}}"#.into(),
+    );
     let e = r.unwrap_err();
     assert!(e.contains("401"), "{e}");
     assert!(!e.contains("sk-test-openai"), "key leaked: {e}");
 
     // Speech to text, OpenAI style multipart.
-    let (base, rx) = stub(200, "application/json", r#"{"text":" open notepad "}"#.into());
+    let (base, rx) = stub(
+        200,
+        "application/json",
+        r#"{"text":" open notepad "}"#.into(),
+    );
     unsafe { std::env::set_var("OPENDIVE_OPENAI_BASE_URL", &base) };
     let stt = opendive::audio::get_stt("openai:whisper-test", &Config::default()).unwrap();
     let text = stt.transcribe(&vec![0i16; 1600]).unwrap();
@@ -199,15 +243,26 @@ fn providers_against_stub_servers() {
     assert_eq!(text, "open notepad");
     let seen = rx.recv().unwrap();
     assert_eq!(seen.path, "/audio/transcriptions");
-    assert!(seen.header("content-type").unwrap().starts_with("multipart/form-data; boundary="));
+    assert!(
+        seen.header("content-type")
+            .unwrap()
+            .starts_with("multipart/form-data; boundary=")
+    );
     assert!(seen.body.contains("whisper-test") && seen.body.contains("RIFF"));
 
     // Speech to text, Gemini.
-    let (base, rx) = stub(200, "application/json", r#"{"candidates":[{"content":{"parts":[{"text":"scroll down"}]}}]}"#.into());
+    let (base, rx) = stub(
+        200,
+        "application/json",
+        r#"{"candidates":[{"content":{"parts":[{"text":"scroll down"}]}}]}"#.into(),
+    );
     unsafe { std::env::set_var("OPENDIVE_GEMINI_BASE_URL", &base) };
     let stt = opendive::audio::get_stt("gemini:gemini-test", &Config::default()).unwrap();
     let text = stt.transcribe(&vec![0i16; 1600]).unwrap();
     unsafe { std::env::remove_var("OPENDIVE_GEMINI_BASE_URL") };
     assert_eq!(text, "scroll down");
-    assert_eq!(rx.recv().unwrap().path, "/models/gemini-test:generateContent");
+    assert_eq!(
+        rx.recv().unwrap().path,
+        "/models/gemini-test:generateContent"
+    );
 }

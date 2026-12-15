@@ -10,8 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use super::capture::{self, Monitor};
 use super::input::Input;
 use super::shell::{self, Opened};
-use super::uia::{Op, Uia};
 use super::ui::{self, Shape};
+use super::uia::{Op, Uia};
 use crate::commands::{Command, HoldKey, Verb};
 use crate::computer::{Computer, make_frame};
 use crate::elements::ElementTable;
@@ -31,7 +31,9 @@ pub struct WinComputer {
 
 impl WinComputer {
     pub fn new(private_mode: bool, elements: bool, change_threshold: f64) -> Self {
-        let private = private_mode.then(|| unsafe { GetForegroundWindow() }.0 as isize).filter(|h| *h != 0);
+        let private = private_mode
+            .then(|| unsafe { GetForegroundWindow() }.0 as isize)
+            .filter(|h| *h != 0);
         WinComputer {
             input: Input::default(),
             uia: elements.then(Uia::start),
@@ -83,7 +85,13 @@ impl WinComputer {
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
             let now = unsafe { GetForegroundWindow() };
-            if !now.is_invalid() && now != before && !shell::process_name(now).is_some_and(|p| p.eq_ignore_ascii_case("SearchHost.exe") || p.eq_ignore_ascii_case("StartMenuExperienceHost.exe")) {
+            if !now.is_invalid()
+                && now != before
+                && !shell::process_name(now).is_some_and(|p| {
+                    p.eq_ignore_ascii_case("SearchHost.exe")
+                        || p.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+                })
+            {
                 std::thread::sleep(Duration::from_millis(300));
                 break;
             }
@@ -97,7 +105,15 @@ impl Computer for WinComputer {
     fn frame(&mut self, max_edge: usize, quality: u8) -> Result<Frame, String> {
         let (img, rect, display) = self.grab()?;
         self.seq += 1;
-        let f = make_frame(&img, rect, &display, self.seq, self.start.elapsed().as_secs_f64(), max_edge, quality);
+        let f = make_frame(
+            &img,
+            rect,
+            &display,
+            self.seq,
+            self.start.elapsed().as_secs_f64(),
+            max_edge,
+            quality,
+        );
         self.last = Some(img);
         f
     }
@@ -116,8 +132,14 @@ impl Computer for WinComputer {
         Some(ElementTable::build(name, frame.width, frame.height, list))
     }
 
-    fn execute(&mut self, cmd: &Command, frame: &Frame, _table: Option<&ElementTable>) -> Result<(), String> {
-        if cmd.verb.mutates() && !super::hook::HOOK_ALIVE.load(std::sync::atomic::Ordering::SeqCst) {
+    fn execute(
+        &mut self,
+        cmd: &Command,
+        frame: &Frame,
+        _table: Option<&ElementTable>,
+    ) -> Result<(), String> {
+        if cmd.verb.mutates() && !super::hook::HOOK_ALIVE.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Err("the Esc twice stop is not running, so I won't touch the mouse or keyboard; restart OpenDive".into());
         }
         match &cmd.verb {
@@ -125,7 +147,12 @@ impl Computer for WinComputer {
                 let (sx, sy) = Self::pt(frame, *x, *y);
                 self.input.move_to(sx, sy)
             }
-            Verb::Click { x, y, button, count } => {
+            Verb::Click {
+                x,
+                y,
+                button,
+                count,
+            } => {
                 let (sx, sy) = Self::pt(frame, *x, *y);
                 self.input.click(sx, sy, *button, *count)
             }
@@ -133,10 +160,13 @@ impl Computer for WinComputer {
                 let (sx, sy) = Self::pt(frame, *x, *y);
                 self.input.click(sx, sy, crate::commands::Button::Left, 2)
             }
-            Verb::Drag { x1, y1, x2, y2 } => self.input.drag(Self::pt(frame, *x1, *y1), Self::pt(frame, *x2, *y2)),
+            Verb::Drag { x1, y1, x2, y2 } => self
+                .input
+                .drag(Self::pt(frame, *x1, *y1), Self::pt(frame, *x2, *y2)),
             Verb::Scroll { x, y, dx, dy } => {
                 let (sx, sy) = Self::pt(frame, *x, *y);
-                self.input.scroll(sx, sy, frame.scale_len(*dx), frame.scale_len(*dy))
+                self.input
+                    .scroll(sx, sy, frame.scale_len(*dx), frame.scale_len(*dy))
             }
             Verb::Type { text } => self.input.type_text(text),
             Verb::Press { keys } => self.input.press(keys),
@@ -159,7 +189,8 @@ impl Computer for WinComputer {
                 match via_uia {
                     Some(Ok(())) => Ok(()),
                     _ => {
-                        let (sx, sy) = Self::element_screen(frame, cmd).ok_or("element has no position")?;
+                        let (sx, sy) =
+                            Self::element_screen(frame, cmd).ok_or("element has no position")?;
                         self.input.click(sx, sy, crate::commands::Button::Left, 1)
                     }
                 }
@@ -169,7 +200,8 @@ impl Computer for WinComputer {
                 match via_uia {
                     Some(Ok(())) => Ok(()),
                     _ => {
-                        let (sx, sy) = Self::element_screen(frame, cmd).ok_or("element has no position")?;
+                        let (sx, sy) =
+                            Self::element_screen(frame, cmd).ok_or("element has no position")?;
                         self.input.click(sx, sy, crate::commands::Button::Left, 1)
                     }
                 }
@@ -177,7 +209,8 @@ impl Computer for WinComputer {
             Verb::ElType { element, text, .. } => {
                 let focused = self.uia.as_ref().map(|u| u.act(element.handle, Op::Focus));
                 if !matches!(focused, Some(Ok(()))) {
-                    let (sx, sy) = Self::element_screen(frame, cmd).ok_or("element has no position")?;
+                    let (sx, sy) =
+                        Self::element_screen(frame, cmd).ok_or("element has no position")?;
                     self.input.click(sx, sy, crate::commands::Button::Left, 1)?;
                 }
                 std::thread::sleep(Duration::from_millis(60));
@@ -201,7 +234,15 @@ impl Computer for WinComputer {
         let sw = frame.scale_len(w).max(1) as usize;
         let sh = frame.scale_len(h).max(1) as usize;
         let crop = img.crop(ix, iy, sw, sh);
-        make_frame(&crop, [sx, sy, crop.width as i32, crop.height as i32], "inspect", frame.seq, frame.t, 1280, 80)
+        make_frame(
+            &crop,
+            [sx, sy, crop.width as i32, crop.height as i32],
+            "inspect",
+            frame.seq,
+            frame.t,
+            1280,
+            80,
+        )
     }
 
     fn release_all(&mut self) -> Vec<String> {
@@ -215,36 +256,72 @@ impl Computer for WinComputer {
         let shape = match &cmd.verb {
             Verb::Click { x, y, .. } | Verb::Double { x, y } | Verb::Move { x, y } => {
                 let (sx, sy) = pt(*x, *y);
-                Some(Shape::Dot { x: sx, y: sy, label: label(cmd.verb.name()) })
+                Some(Shape::Dot {
+                    x: sx,
+                    y: sy,
+                    label: label(cmd.verb.name()),
+                })
             }
             Verb::Scroll { x, y, .. } => {
                 let (sx, sy) = pt(*x, *y);
-                Some(Shape::Dot { x: sx, y: sy, label: label("scroll") })
+                Some(Shape::Dot {
+                    x: sx,
+                    y: sy,
+                    label: label("scroll"),
+                })
             }
             Verb::Drag { x1, y1, x2, y2 } | Verb::Arrow { x1, y1, x2, y2 } => {
                 let (a, b) = pt(*x1, *y1);
                 let (c, d) = pt(*x2, *y2);
-                Some(Shape::Arrow { x1: a, y1: b, x2: c, y2: d })
+                Some(Shape::Arrow {
+                    x1: a,
+                    y1: b,
+                    x2: c,
+                    y2: d,
+                })
             }
             Verb::PointAt { x, y, label: l } => {
                 let (sx, sy) = pt(*x, *y);
-                Some(Shape::Dot { x: sx, y: sy, label: l.clone() })
+                Some(Shape::Dot {
+                    x: sx,
+                    y: sy,
+                    label: l.clone(),
+                })
             }
             Verb::Circle { x, y, r } => {
                 let (sx, sy) = pt(*x, *y);
-                Some(Shape::Circle { x: sx, y: sy, r: frame.scale_len(*r).max(8) })
+                Some(Shape::Circle {
+                    x: sx,
+                    y: sy,
+                    r: frame.scale_len(*r).max(8),
+                })
             }
             Verb::Highlight { x, y, w, h } => {
                 let (sx, sy) = pt(*x, *y);
-                Some(Shape::Rect { x: sx, y: sy, w: frame.scale_len(*w), h: frame.scale_len(*h), label: String::new() })
+                Some(Shape::Rect {
+                    x: sx,
+                    y: sy,
+                    w: frame.scale_len(*w),
+                    h: frame.scale_len(*h),
+                    label: String::new(),
+                })
             }
-            Verb::ElPress { element, .. } | Verb::ElType { element, .. } | Verb::ElFocus { element, .. } | Verb::ElPoint { element, .. } => {
+            Verb::ElPress { element, .. }
+            | Verb::ElType { element, .. }
+            | Verb::ElFocus { element, .. }
+            | Verb::ElPoint { element, .. } => {
                 let (sx, sy) = pt(element.x as i64, element.y as i64);
                 let l = match &cmd.verb {
                     Verb::ElPoint { label: l, .. } if !l.is_empty() => l.clone(),
                     _ => label(&element.name()),
                 };
-                Some(Shape::Rect { x: sx, y: sy, w: frame.scale_len(element.w as i64), h: frame.scale_len(element.h as i64), label: l })
+                Some(Shape::Rect {
+                    x: sx,
+                    y: sy,
+                    w: frame.scale_len(element.w as i64),
+                    h: frame.scale_len(element.h as i64),
+                    label: l,
+                })
             }
             Verb::Clear => {
                 ui::overlay_clear();

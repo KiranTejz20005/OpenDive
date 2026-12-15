@@ -81,7 +81,12 @@ pub fn risk(levels: u32) -> Question {
 
 pub trait Decider: Send + Sync {
     fn name(&self) -> String;
-    fn decide(&self, questions: &[Question], text: &str, images: &[Frame]) -> Result<Vec<Answer>, String>;
+    fn decide(
+        &self,
+        questions: &[Question],
+        text: &str,
+        images: &[Frame],
+    ) -> Result<Vec<Answer>, String>;
 }
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -113,7 +118,10 @@ pub fn risk_level(text: &str, levels: u32) -> f64 {
             r")\b"
         ),
     );
-    let mild = re(&MILD, r"(?i)\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b");
+    let mild = re(
+        &MILD,
+        r"(?i)\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b",
+    );
     if risky.is_match(text) {
         top as f64
     } else if mild.is_match(text) {
@@ -129,7 +137,12 @@ impl Decider for LocalDecider {
     fn name(&self) -> String {
         "local".into()
     }
-    fn decide(&self, questions: &[Question], text: &str, _images: &[Frame]) -> Result<Vec<Answer>, String> {
+    fn decide(
+        &self,
+        questions: &[Question],
+        text: &str,
+        _images: &[Frame],
+    ) -> Result<Vec<Answer>, String> {
         let start = Instant::now();
         let imperative = re(
             &IMPERATIVE,
@@ -138,7 +151,11 @@ impl Decider for LocalDecider {
         Ok(questions
             .iter()
             .map(|q| {
-                let mut a = Answer { name: q.name.clone(), backend: "local".into(), ..Default::default() };
+                let mut a = Answer {
+                    name: q.name.clone(),
+                    backend: "local".into(),
+                    ..Default::default()
+                };
                 match q.kind {
                     Kind::Predicate => {
                         a.probability = Some(match q.name.as_str() {
@@ -154,11 +171,20 @@ impl Decider for LocalDecider {
                         })
                     }
                     Kind::Choice => {
-                        let words: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(String::from).collect();
+                        let words: Vec<String> = text
+                            .to_lowercase()
+                            .split(|c: char| !c.is_alphanumeric())
+                            .map(String::from)
+                            .collect();
                         a.choice = q
                             .options
                             .iter()
-                            .max_by_key(|o| o.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && words.iter().any(|x| x == w)).count())
+                            .max_by_key(|o| {
+                                o.to_lowercase()
+                                    .split(|c: char| !c.is_alphanumeric())
+                                    .filter(|w| !w.is_empty() && words.iter().any(|x| x == w))
+                                    .count()
+                            })
                             .cloned();
                     }
                     Kind::Score => a.score = Some(risk_level(text, q.levels.max(2))),
@@ -184,19 +210,37 @@ fn json_object(raw: &str) -> Option<Value> {
     serde_json::from_str(raw.get(start..=end)?).ok()
 }
 
-pub fn parse_answers(questions: &[Question], raw: &str, backend: &str, ms: f64) -> Result<Vec<Answer>, String> {
+pub fn parse_answers(
+    questions: &[Question],
+    raw: &str,
+    backend: &str,
+    ms: f64,
+) -> Result<Vec<Answer>, String> {
     let v = json_object(raw).ok_or("decision reply is not JSON")?;
-    let rows = v["answers"].as_array().ok_or("decision answers must be a list")?;
+    let rows = v["answers"]
+        .as_array()
+        .ok_or("decision answers must be a list")?;
     if rows.len() != questions.len() {
         return Err("incomplete decision answers".into());
     }
     questions
         .iter()
         .map(|q| {
-            let row = rows.iter().find(|r| r["name"] == q.name.as_str()).ok_or(format!("missing answer for {}", q.name))?;
-            let mut a = Answer { name: q.name.clone(), backend: backend.into(), latency_ms: ms, ..Default::default() };
+            let row = rows
+                .iter()
+                .find(|r| r["name"] == q.name.as_str())
+                .ok_or(format!("missing answer for {}", q.name))?;
+            let mut a = Answer {
+                name: q.name.clone(),
+                backend: backend.into(),
+                latency_ms: ms,
+                ..Default::default()
+            };
             let num = |key: &str, max: f64| -> Result<f64, String> {
-                row[key].as_f64().filter(|x| (0.0..=max).contains(x)).ok_or(format!("invalid {key} for {}", q.name))
+                row[key]
+                    .as_f64()
+                    .filter(|x| (0.0..=max).contains(x))
+                    .ok_or(format!("invalid {key} for {}", q.name))
             };
             match q.kind {
                 Kind::Predicate => a.probability = Some(num("probability", 1.0)?),
@@ -218,7 +262,12 @@ impl Decider for StructuredDecider {
     fn name(&self) -> String {
         format!("structured:{}", self.provider.name())
     }
-    fn decide(&self, questions: &[Question], text: &str, images: &[Frame]) -> Result<Vec<Answer>, String> {
+    fn decide(
+        &self,
+        questions: &[Question],
+        text: &str,
+        images: &[Frame],
+    ) -> Result<Vec<Answer>, String> {
         let start = Instant::now();
         let payload = json!({
             "text": text,
@@ -228,8 +277,20 @@ impl Decider for StructuredDecider {
                 "levels": if q.kind == Kind::Score { json!(q.levels) } else { Value::Null },
             })).collect::<Vec<_>>(),
         });
-        let raw = self.provider.complete(&[Message::system(STRUCTURED_PROMPT), Message::user(payload.to_string())], images, 300)?;
-        parse_answers(questions, &raw, &self.name(), start.elapsed().as_secs_f64() * 1000.0)
+        let raw = self.provider.complete(
+            &[
+                Message::system(STRUCTURED_PROMPT),
+                Message::user(payload.to_string()),
+            ],
+            images,
+            300,
+        )?;
+        parse_answers(
+            questions,
+            &raw,
+            &self.name(),
+            start.elapsed().as_secs_f64() * 1000.0,
+        )
     }
 }
 
@@ -240,11 +301,19 @@ pub fn get_decider(spec: &str, cfg: &Config) -> Result<Arc<dyn Decider>, String>
         return Ok(Arc::new(LocalDecider));
     }
     let rest = spec.strip_prefix("structured:").unwrap_or(spec);
-    Ok(Arc::new(StructuredDecider { provider: get_provider(rest, cfg)? }))
+    Ok(Arc::new(StructuredDecider {
+        provider: get_provider(rest, cfg)?,
+    }))
 }
 
 /// Run a decision on a helper thread; None when it fails or takes too long.
-pub fn decide_with_timeout(d: &Arc<dyn Decider>, questions: Vec<Question>, text: String, images: Vec<Frame>, timeout: Duration) -> Option<Result<Vec<Answer>, String>> {
+pub fn decide_with_timeout(
+    d: &Arc<dyn Decider>,
+    questions: Vec<Question>,
+    text: String,
+    images: Vec<Frame>,
+    timeout: Duration,
+) -> Option<Result<Vec<Answer>, String>> {
     let (tx, rx) = mpsc::channel();
     let d = d.clone();
     std::thread::spawn(move || {
@@ -260,10 +329,24 @@ mod tests {
     #[test]
     fn local_heuristic() {
         let d = LocalDecider;
-        assert_eq!(d.decide(&[risk(5)], "click the Send button", &[]).unwrap()[0].score, Some(4.0));
-        assert_eq!(d.decide(&[risk(5)], "save the file", &[]).unwrap()[0].score, Some(2.0));
-        assert_eq!(d.decide(&[risk(5)], "scroll down", &[]).unwrap()[0].score, Some(0.0));
-        assert_eq!(d.decide(&[addressed_to_agent()], "please open notepad", &[]).unwrap()[0].probability, Some(0.85));
+        assert_eq!(
+            d.decide(&[risk(5)], "click the Send button", &[]).unwrap()[0].score,
+            Some(4.0)
+        );
+        assert_eq!(
+            d.decide(&[risk(5)], "save the file", &[]).unwrap()[0].score,
+            Some(2.0)
+        );
+        assert_eq!(
+            d.decide(&[risk(5)], "scroll down", &[]).unwrap()[0].score,
+            Some(0.0)
+        );
+        assert_eq!(
+            d.decide(&[addressed_to_agent()], "please open notepad", &[])
+                .unwrap()[0]
+                .probability,
+            Some(0.85)
+        );
     }
 
     #[test]
@@ -272,6 +355,14 @@ mod tests {
         let a = parse_answers(&qs, "```json\n{\"answers\":[{\"name\":\"risk\",\"type\":\"score\",\"score\":3},{\"name\":\"step_done\",\"type\":\"predicate\",\"probability\":0.9}]}\n```", "t", 1.0).unwrap();
         assert_eq!(a[0].score, Some(3.0));
         assert_eq!(a[1].probability, Some(0.9));
-        assert!(parse_answers(&qs, "{\"answers\":[{\"name\":\"risk\",\"score\":9}]}", "t", 1.0).is_err());
+        assert!(
+            parse_answers(
+                &qs,
+                "{\"answers\":[{\"name\":\"risk\",\"score\":9}]}",
+                "t",
+                1.0
+            )
+            .is_err()
+        );
     }
 }

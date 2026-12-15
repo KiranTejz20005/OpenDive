@@ -1,4 +1,6 @@
 //! OpenDive for Windows: a voice and screen agent in one small Rust binary.
+pub mod audio;
+pub mod bench;
 pub mod brain;
 pub mod commands;
 pub mod computer;
@@ -9,14 +11,12 @@ pub mod http;
 pub mod image;
 pub mod instant;
 pub mod keys;
-pub mod prompt;
-pub mod providers;
-pub mod safety;
-pub mod tasks;
-pub mod audio;
 pub mod live;
 pub mod mcp;
-pub mod bench;
+pub mod prompt;
+pub mod providers;
 pub mod replay;
+pub mod safety;
+pub mod tasks;
 #[cfg(windows)]
 pub mod win;

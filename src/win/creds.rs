@@ -2,7 +2,10 @@
 //! `OpenDive/<vendor>`), never in the config file.
 
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Security::Credentials::{CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW};
+use windows::Win32::Security::Credentials::{
+    CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
+    CredReadW, CredWriteW,
+};
 use windows::core::{PCWSTR, PWSTR};
 
 use super::wide;
@@ -38,7 +41,8 @@ pub fn read(vendor: &str) -> Option<String> {
     unsafe {
         CredReadW(PCWSTR(t.as_ptr()), CRED_TYPE_GENERIC, None, &mut p).ok()?;
         let c = &*p;
-        let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+        let bytes =
+            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
         CredFree(p as *const _);
         String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
     }

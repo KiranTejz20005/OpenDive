@@ -8,13 +8,19 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    TreeScope_Descendants, TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationCacheRequest,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Descendants,
+    TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::BSTR;
@@ -95,7 +101,9 @@ impl Worker {
     fn new() -> Result<Self, String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("UI Automation: {e}"))?;
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("UI Automation: {e}"))?;
             let cache = automation.CreateCacheRequest().map_err(|e| e.to_string())?;
             for p in [
                 UIA_ControlTypePropertyId,
@@ -109,8 +117,14 @@ impl Worker {
             ] {
                 cache.AddProperty(p).map_err(|e| e.to_string())?;
             }
-            cache.SetTreeScope(TreeScope_Element).map_err(|e| e.to_string())?;
-            Ok(Worker { automation, cache, last: Vec::new() })
+            cache
+                .SetTreeScope(TreeScope_Element)
+                .map_err(|e| e.to_string())?;
+            Ok(Worker {
+                automation,
+                cache,
+                last: Vec::new(),
+            })
         }
     }
 
@@ -122,11 +136,20 @@ impl Worker {
             if hwnd.is_invalid() {
                 return out;
             }
-            let Ok(root) = self.automation.ElementFromHandle(hwnd) else { return out };
-            let Ok(cond) = self.automation.ControlViewCondition() else { return out };
-            let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, &cond, &self.cache) else { return out };
+            let Ok(root) = self.automation.ElementFromHandle(hwnd) else {
+                return out;
+            };
+            let Ok(cond) = self.automation.ControlViewCondition() else {
+                return out;
+            };
+            let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, &cond, &self.cache) else {
+                return out;
+            };
             let n = all.Length().unwrap_or(0).min(4000);
-            let (sx, sy) = (frame.0 as f64 / region[2].max(1) as f64, frame.1 as f64 / region[3].max(1) as f64);
+            let (sx, sy) = (
+                frame.0 as f64 / region[2].max(1) as f64,
+                frame.1 as f64 / region[3].max(1) as f64,
+            );
             for i in 0..n {
                 if out.len() >= MAX_ELEMENTS {
                     break;
@@ -147,7 +170,12 @@ impl Worker {
                     el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                         .and_then(|p| p.CurrentValue())
                         .ok()
-                        .map(|v| String::from_utf16_lossy(&v).chars().take(200).collect::<String>())
+                        .map(|v| {
+                            String::from_utf16_lossy(&v)
+                                .chars()
+                                .take(200)
+                                .collect::<String>()
+                        })
                         .filter(|v| !v.is_empty())
                 } else if password {
                     Some("(password)".into())
@@ -181,7 +209,11 @@ impl Worker {
         let el = self.last.get(handle).ok_or("stale_target")?;
         unsafe {
             // Stale check: the element must still be on screen where it was.
-            if el.CurrentBoundingRectangle().map(|r| r.right - r.left <= 0).unwrap_or(true) {
+            if el
+                .CurrentBoundingRectangle()
+                .map(|r| r.right - r.left <= 0)
+                .unwrap_or(true)
+            {
                 return Err("stale_target: the element is gone".into());
             }
             match op {
@@ -191,14 +223,44 @@ impl Worker {
                     for way in press_ways(role) {
                         let ok = match way {
                             Way::Focus => el.SetFocus().is_ok(),
-                            Way::Invoke => el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).and_then(|p| p.Invoke()).is_ok(),
-                            Way::Toggle => el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).and_then(|p| p.Toggle()).is_ok(),
-                            Way::Select => el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).and_then(|p| p.Select()).is_ok(),
-                            Way::Expand => el
-                                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                                .and_then(|p| if p.CurrentExpandCollapseState()? == ExpandCollapseState_Collapsed { p.Expand() } else { p.Collapse() })
+                            Way::Invoke => el
+                                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(
+                                    UIA_InvokePatternId,
+                                )
+                                .and_then(|p| p.Invoke())
                                 .is_ok(),
-                            Way::Default => el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId).and_then(|p| p.DoDefaultAction()).is_ok(),
+                            Way::Toggle => el
+                                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(
+                                    UIA_TogglePatternId,
+                                )
+                                .and_then(|p| p.Toggle())
+                                .is_ok(),
+                            Way::Select => el
+                                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                                    UIA_SelectionItemPatternId,
+                                )
+                                .and_then(|p| p.Select())
+                                .is_ok(),
+                            Way::Expand => el
+                                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                                    UIA_ExpandCollapsePatternId,
+                                )
+                                .and_then(|p| {
+                                    if p.CurrentExpandCollapseState()?
+                                        == ExpandCollapseState_Collapsed
+                                    {
+                                        p.Expand()
+                                    } else {
+                                        p.Collapse()
+                                    }
+                                })
+                                .is_ok(),
+                            Way::Default => el
+                                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                                    UIA_LegacyIAccessiblePatternId,
+                                )
+                                .and_then(|p| p.DoDefaultAction())
+                                .is_ok(),
                         };
                         if ok {
                             return Ok(());
@@ -216,10 +278,18 @@ fn worker(rx: Receiver<Req>) {
     for req in rx {
         match req {
             Req::Read(region, frame, reply) => {
-                let _ = reply.send(w.as_mut().map(|w| w.read(region, frame)).unwrap_or_default());
+                let _ = reply.send(
+                    w.as_mut()
+                        .map(|w| w.read(region, frame))
+                        .unwrap_or_default(),
+                );
             }
             Req::Act(h, op, reply) => {
-                let _ = reply.send(w.as_ref().ok_or_else(|| "UI Automation is unavailable".to_string()).and_then(|w| w.act(h, op)));
+                let _ = reply.send(
+                    w.as_ref()
+                        .ok_or_else(|| "UI Automation is unavailable".to_string())
+                        .and_then(|w| w.act(h, op)),
+                );
             }
         }
     }
@@ -228,7 +298,10 @@ fn worker(rx: Receiver<Req>) {
 impl Uia {
     pub fn start() -> Self {
         let (tx, rx) = channel();
-        std::thread::Builder::new().name("uia".into()).spawn(move || worker(rx)).expect("uia thread");
+        std::thread::Builder::new()
+            .name("uia".into())
+            .spawn(move || worker(rx))
+            .expect("uia thread");
         Uia { tx }
     }
 
@@ -239,12 +312,16 @@ impl Uia {
         if self.tx.send(Req::Read(region, frame, tx)).is_err() {
             return Vec::new();
         }
-        rx.recv_timeout(Duration::from_millis(1500)).unwrap_or_default()
+        rx.recv_timeout(Duration::from_millis(1500))
+            .unwrap_or_default()
     }
 
     pub fn act(&self, handle: usize, op: Op) -> Result<(), String> {
         let (tx, rx) = channel();
-        self.tx.send(Req::Act(handle, op, tx)).map_err(|_| "UI Automation stopped".to_string())?;
-        rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "UI Automation did not answer".to_string())?
+        self.tx
+            .send(Req::Act(handle, op, tx))
+            .map_err(|_| "UI Automation stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "UI Automation did not answer".to_string())?
     }
 }

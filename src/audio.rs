@@ -41,7 +41,11 @@ pub fn rms_dbfs(pcm: &[i16]) -> f64 {
         return -120.0;
     }
     let acc: f64 = pcm.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / pcm.len() as f64;
-    if acc <= 0.0 { -120.0 } else { 20.0 * (acc.sqrt() / 32768.0).log10() }
+    if acc <= 0.0 {
+        -120.0
+    } else {
+        20.0 * (acc.sqrt() / 32768.0).log10()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +117,9 @@ impl EnergyVad {
         }
         self.buf.extend_from_slice(pcm);
         self.silent = if voiced { 0 } else { self.silent + n };
-        if self.silent * 1000 >= self.hangover_ms as u64 * self.rate as u64 || self.buf.len() as f64 / self.rate as f64 >= self.max_utterance_s {
+        if self.silent * 1000 >= self.hangover_ms as u64 * self.rate as u64
+            || self.buf.len() as f64 / self.rate as f64 >= self.max_utterance_s
+        {
             out.push(VadEvent::End(std::mem::take(&mut self.buf)));
             self.active = false;
             self.voiced = 0;
@@ -136,10 +142,20 @@ pub struct OpenAiStt {
 }
 
 /// A multipart/form-data body with one file and plain fields.
-pub fn multipart(boundary: &str, fields: &[(&str, &str)], file_field: &str, filename: &str, mime: &str, data: &[u8]) -> Vec<u8> {
+pub fn multipart(
+    boundary: &str,
+    fields: &[(&str, &str)],
+    file_field: &str,
+    filename: &str,
+    mime: &str,
+    data: &[u8],
+) -> Vec<u8> {
     let mut b = Vec::new();
     for (k, v) in fields {
-        b.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        b.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
+        );
     }
     b.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
     b.extend_from_slice(data);
@@ -152,16 +168,40 @@ impl Stt for OpenAiStt {
         format!("{}:{}", self.vendor, self.model)
     }
     fn transcribe(&self, samples: &[i16]) -> Result<String, String> {
-        let boundary = format!("opendive{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(7));
-        let body = multipart(&boundary, &[("model", &self.model), ("response_format", "json")], "file", "speech.wav", "audio/wav", &wav(samples, RATE));
-        let mut headers = vec![("Content-Type", format!("multipart/form-data; boundary={boundary}"))];
+        let boundary = format!(
+            "opendive{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(7)
+        );
+        let body = multipart(
+            &boundary,
+            &[("model", &self.model), ("response_format", "json")],
+            "file",
+            "speech.wav",
+            "audio/wav",
+            &wav(samples, RATE),
+        );
+        let mut headers = vec![(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )];
         match &self.key {
             Some(k) => headers.push(("Authorization", format!("Bearer {k}"))),
-            None if self.vendor == "openai" => return Err("no OpenAI API key for speech to text: add it in Settings".into()),
+            None if self.vendor == "openai" => {
+                return Err("no OpenAI API key for speech to text: add it in Settings".into());
+            }
             None => {}
         }
-        let text = post_bytes(&format!("{}/audio/transcriptions", self.base), &headers, &body).map_err(|e| format!("speech to text: {e}"))?;
-        let v: Value = serde_json::from_str(&text).map_err(|_| "speech to text: bad reply".to_string())?;
+        let text = post_bytes(
+            &format!("{}/audio/transcriptions", self.base),
+            &headers,
+            &body,
+        )
+        .map_err(|e| format!("speech to text: {e}"))?;
+        let v: Value =
+            serde_json::from_str(&text).map_err(|_| "speech to text: bad reply".to_string())?;
         Ok(clean_transcript(v["text"].as_str().unwrap_or("")))
     }
 }
@@ -177,7 +217,10 @@ impl Stt for GeminiStt {
         format!("gemini:{}", self.model)
     }
     fn transcribe(&self, samples: &[i16]) -> Result<String, String> {
-        let key = self.key.clone().ok_or("no Gemini API key for speech to text")?;
+        let key = self
+            .key
+            .clone()
+            .ok_or("no Gemini API key for speech to text")?;
         let body = json!({
             "contents": [{"role": "user", "parts": [
                 {"inline_data": {"mime_type": "audio/wav", "data": base64(&wav(samples, RATE))}},
@@ -185,10 +228,18 @@ impl Stt for GeminiStt {
             ]}],
             "generationConfig": {"temperature": 0}
         });
-        let v = post_json(&format!("{}/models/{}:generateContent", self.base, self.model), &[("x-goog-api-key", key)], &body)
-            .map_err(|e| format!("speech to text: {e}"))?;
+        let v = post_json(
+            &format!("{}/models/{}:generateContent", self.base, self.model),
+            &[("x-goog-api-key", key)],
+            &body,
+        )
+        .map_err(|e| format!("speech to text: {e}"))?;
         let mut out = String::new();
-        for p in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
+        for p in v["candidates"][0]["content"]["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             if let Some(t) = p["text"].as_str() {
                 out.push_str(t);
             }
@@ -202,7 +253,10 @@ const NOISE: &str = r"\[[^\]]*\]|\([^)]*\)|（[^）]*）|［[^］]*］|【[^】]
 
 fn strip_noise(text: &str) -> String {
     let re = regex_lite::Regex::new(NOISE).unwrap();
-    re.replace_all(text, " ").split_whitespace().collect::<Vec<_>>().join(" ")
+    re.replace_all(text, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Clean a transcript before it runs: drop noise tags and extra spaces, but
@@ -214,14 +268,22 @@ pub fn clean_transcript(text: &str) -> String {
     let mut from = 0;
     while let Some(i) = lower[from..].find("type").map(|i| i + from) {
         from = i + 4;
-        let word_start = i == 0 || !lower[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric());
+        let word_start = i == 0
+            || !lower[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
         let after = &text[i + 4..];
         let open_at = after.len() - after.trim_start().len();
         if !word_start || open_at == 0 {
             continue;
         }
-        let Some(open) = after[open_at..].chars().next() else { continue };
-        let Some(&(_, close)) = pairs.iter().find(|(o, _)| *o == open) else { continue };
+        let Some(open) = after[open_at..].chars().next() else {
+            continue;
+        };
+        let Some(&(_, close)) = pairs.iter().find(|(o, _)| *o == open) else {
+            continue;
+        };
         let body_start = i + 4 + open_at + open.len_utf8();
         // The first closing quote after which only noise, punctuation and "please" remain.
         for (j, c) in text[body_start..].char_indices() {
@@ -230,11 +292,19 @@ pub fn clean_transcript(text: &str) -> String {
             }
             let end = body_start + j + c.len_utf8();
             let rest = strip_noise(&text[end..]).to_lowercase();
-            let rest: String = rest.replace("please", " ").chars().filter(|c| !matches!(c, '.' | ',' | '!' | '?') && !c.is_whitespace()).collect();
+            let rest: String = rest
+                .replace("please", " ")
+                .chars()
+                .filter(|c| !matches!(c, '.' | ',' | '!' | '?') && !c.is_whitespace())
+                .collect();
             if rest.is_empty() {
                 let head = strip_noise(&text[..i]);
                 let quoted = &text[i + 4 + open_at..end];
-                return if head.is_empty() { format!("type {quoted}") } else { format!("{head} type {quoted}") };
+                return if head.is_empty() {
+                    format!("type {quoted}")
+                } else {
+                    format!("{head} type {quoted}")
+                };
             }
         }
     }
@@ -257,11 +327,20 @@ pub fn get_stt(spec: &str, cfg: &Config) -> Result<Box<dyn Stt>, String> {
     match vendor.as_str() {
         "fake" => Ok(Box::new(FakeStt(model))),
         "gemini" | "google" => Ok(Box::new(GeminiStt {
-            model: if model.is_empty() { "gemini-3.1-flash-lite".into() } else { model },
+            model: if model.is_empty() {
+                "gemini-3.1-flash-lite".into()
+            } else {
+                model
+            },
             key: cfg.api_key("gemini"),
             base: cfg.base_url("gemini")?,
         })),
-        _ => Ok(Box::new(OpenAiStt { key: cfg.api_key(&vendor), base: cfg.base_url(&vendor)?, vendor, model })),
+        _ => Ok(Box::new(OpenAiStt {
+            key: cfg.api_key(&vendor),
+            base: cfg.base_url(&vendor)?,
+            vendor,
+            model,
+        })),
     }
 }
 
@@ -271,12 +350,27 @@ mod clean_tests {
 
     #[test]
     fn cleans_noise_and_keeps_dictation() {
-        assert_eq!(clean_transcript("  [music] open notepad (coughs) ♪ "), "open notepad");
-        assert_eq!(clean_transcript("*laughs* scroll   down 【noise】"), "scroll down");
-        assert_eq!(clean_transcript("[silence] type \"Call (212) 555-0147\" [music]."), "type \"Call (212) 555-0147\"");
-        assert_eq!(clean_transcript("type “it's [really] fine” please"), "type “it's [really] fine”");
+        assert_eq!(
+            clean_transcript("  [music] open notepad (coughs) ♪ "),
+            "open notepad"
+        );
+        assert_eq!(
+            clean_transcript("*laughs* scroll   down 【noise】"),
+            "scroll down"
+        );
+        assert_eq!(
+            clean_transcript("[silence] type \"Call (212) 555-0147\" [music]."),
+            "type \"Call (212) 555-0147\""
+        );
+        assert_eq!(
+            clean_transcript("type “it's [really] fine” please"),
+            "type “it's [really] fine”"
+        );
         // Not at the end of the request: cleaned like the rest.
-        assert_eq!(clean_transcript("type \"a (b)\" and press enter"), "type \"a \" and press enter");
+        assert_eq!(
+            clean_transcript("type \"a (b)\" and press enter"),
+            "type \"a \" and press enter"
+        );
         assert_eq!(clean_transcript("prototype \"x (y)\""), "prototype \"x \"");
     }
 }
@@ -297,7 +391,9 @@ mod tests {
     fn vad_finds_an_utterance() {
         let mut v = EnergyVad::new(300);
         let quiet = vec![10i16; 320];
-        let loud: Vec<i16> = (0..320).map(|i| if i % 2 == 0 { 8000 } else { -8000 }).collect();
+        let loud: Vec<i16> = (0..320)
+            .map(|i| if i % 2 == 0 { 8000 } else { -8000 })
+            .collect();
         let mut events = Vec::new();
         for _ in 0..20 {
             events.extend(v.feed(&quiet));
@@ -319,7 +415,9 @@ mod tests {
     fn multipart_shape() {
         let b = multipart("B", &[("model", "m")], "file", "a.wav", "audio/wav", b"xy");
         let s = String::from_utf8_lossy(&b);
-        assert!(s.starts_with("--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n"));
+        assert!(
+            s.starts_with("--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n")
+        );
         assert!(s.ends_with("xy\r\n--B--\r\n"));
     }
 }

@@ -28,10 +28,16 @@ pub struct Message {
 
 impl Message {
     pub fn system(c: impl Into<String>) -> Self {
-        Message { role: "system".into(), content: c.into() }
+        Message {
+            role: "system".into(),
+            content: c.into(),
+        }
     }
     pub fn user(c: impl Into<String>) -> Self {
-        Message { role: "user".into(), content: c.into() }
+        Message {
+            role: "user".into(),
+            content: c.into(),
+        }
     }
 }
 
@@ -52,13 +58,18 @@ struct Clock {
 
 impl Clock {
     fn new() -> Self {
-        Clock { start: Instant::now(), t: Timing::default() }
+        Clock {
+            start: Instant::now(),
+            t: Timing::default(),
+        }
     }
     fn ms(&self) -> f64 {
         self.start.elapsed().as_secs_f64() * 1000.0
     }
     fn headers(&mut self) {
-        self.t.headers_ms.get_or_insert(self.start.elapsed().as_secs_f64() * 1000.0);
+        self.t
+            .headers_ms
+            .get_or_insert(self.start.elapsed().as_secs_f64() * 1000.0);
     }
     fn token(&mut self) {
         if self.t.first_token_ms.is_none() {
@@ -80,10 +91,21 @@ pub trait Provider: Send + Sync {
         Space::Pixels
     }
     /// Stream text deltas to `on_text`; it returns false to stop the stream.
-    fn stream(&self, messages: &[Message], images: &[Frame], max_tokens: u32, on_text: &mut OnText) -> Result<Timing, String>;
+    fn stream(
+        &self,
+        messages: &[Message],
+        images: &[Frame],
+        max_tokens: u32,
+        on_text: &mut OnText,
+    ) -> Result<Timing, String>;
 
     /// The whole reply as one string.
-    fn complete(&self, messages: &[Message], images: &[Frame], max_tokens: u32) -> Result<String, String> {
+    fn complete(
+        &self,
+        messages: &[Message],
+        images: &[Frame],
+        max_tokens: u32,
+    ) -> Result<String, String> {
         let mut out = String::new();
         self.stream(messages, images, max_tokens, &mut |t| {
             out.push_str(t);
@@ -96,26 +118,40 @@ pub trait Provider: Send + Sync {
 pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, String> {
     let (vendor, model) = split_spec(spec);
     if model.is_empty() && vendor != "fake" {
-        return Err(format!("provider {spec:?} needs a model, e.g. {vendor}:<model>"));
+        return Err(format!(
+            "provider {spec:?} needs a model, e.g. {vendor}:<model>"
+        ));
     }
     Ok(match vendor.as_str() {
-        "openai" | "openai-responses" => Box::new(OpenAI { model, key: cfg.api_key("openai"), base: cfg.base_url("openai")? }),
-        "anthropic" | "claude" => Box::new(Anthropic { model, key: cfg.api_key("anthropic"), base: cfg.base_url("anthropic")? }),
+        "openai" | "openai-responses" => Box::new(OpenAI {
+            model,
+            key: cfg.api_key("openai"),
+            base: cfg.base_url("openai")?,
+        }),
+        "anthropic" | "claude" => Box::new(Anthropic {
+            model,
+            key: cfg.api_key("anthropic"),
+            base: cfg.base_url("anthropic")?,
+        }),
         "gemini" | "google" => Box::new(Gemini {
             model: model.trim_start_matches("models/").to_string(),
             key: cfg.api_key("gemini"),
             base: cfg.base_url("gemini")?,
             thinking: Mutex::new(Gemini::default_thinking(&model)),
         }),
-        "openrouter" | "ollama" | "lmstudio" | "vllm" | "openai-compatible" => Box::new(Compatible {
-            key: cfg.api_key(&vendor),
-            base: cfg.base_url(&vendor)?,
-            space: Space::by_model(&model),
-            model,
-            vendor,
-        }),
+        "openrouter" | "ollama" | "lmstudio" | "vllm" | "openai-compatible" => {
+            Box::new(Compatible {
+                key: cfg.api_key(&vendor),
+                base: cfg.base_url(&vendor)?,
+                space: Space::by_model(&model),
+                model,
+                vendor,
+            })
+        }
         // fake:script:PATH plays turns from a file, separated by lines of "---".
-        "fake" if model.starts_with("script:") => Box::new(Fake::from_file(&model["script:".len()..])?),
+        "fake" if model.starts_with("script:") => {
+            Box::new(Fake::from_file(&model["script:".len()..])?)
+        }
         "fake" => Box::new(Fake::demo()),
         _ => {
             return Err(format!(
@@ -135,7 +171,8 @@ pub fn coordinate_space(p: &dyn Provider, setting: &str) -> Space {
 }
 
 fn need_key(key: &Option<String>, vendor: &str, env: &str) -> Result<String, String> {
-    key.clone().ok_or_else(|| format!("no {vendor} API key: add it in Settings or set {env}"))
+    key.clone()
+        .ok_or_else(|| format!("no {vendor} API key: add it in Settings or set {env}"))
 }
 
 // ---------------------------------------------------------------- OpenAI
@@ -148,7 +185,10 @@ pub struct OpenAI {
 
 impl OpenAI {
     pub fn payload(&self, messages: &[Message], images: &[Frame], max_tokens: u32) -> Value {
-        let mut items: Vec<Value> = messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect();
+        let mut items: Vec<Value> = messages
+            .iter()
+            .map(|m| json!({"role": m.role, "content": m.content}))
+            .collect();
         if !images.is_empty() {
             if items.last().is_none_or(|m| m["role"] != "user") {
                 items.push(json!({"role": "user", "content": ""}));
@@ -172,7 +212,13 @@ impl Provider for OpenAI {
     fn name(&self) -> String {
         format!("openai:{}", self.model)
     }
-    fn stream(&self, messages: &[Message], images: &[Frame], max_tokens: u32, on_text: &mut OnText) -> Result<Timing, String> {
+    fn stream(
+        &self,
+        messages: &[Message],
+        images: &[Frame],
+        max_tokens: u32,
+        on_text: &mut OnText,
+    ) -> Result<Timing, String> {
         let key = need_key(&self.key, "OpenAI", "OPENAI_API_KEY")?;
         let mut clock = Clock::new();
         let mut r = post_json_stream(
@@ -188,7 +234,8 @@ impl Provider for OpenAI {
                 finished = true;
                 return Ok(false);
             }
-            let ev: Value = serde_json::from_str(d).map_err(|e| format!("OpenAI: bad event: {e}"))?;
+            let ev: Value =
+                serde_json::from_str(d).map_err(|e| format!("OpenAI: bad event: {e}"))?;
             match ev["type"].as_str().unwrap_or("") {
                 "response.output_text.delta" => {
                     if let Some(t) = ev["delta"].as_str() {
@@ -206,8 +253,14 @@ impl Provider for OpenAI {
                     finished = true;
                     return Ok(false);
                 }
-                k @ ("error" | "response.failed" | "response.incomplete" | "response.refusal.done") => {
-                    let msg = ev["error"]["message"].as_str().or(ev["response"]["error"]["message"].as_str()).unwrap_or("");
+                k @ ("error"
+                | "response.failed"
+                | "response.incomplete"
+                | "response.refusal.done") => {
+                    let msg = ev["error"]["message"]
+                        .as_str()
+                        .or(ev["response"]["error"]["message"].as_str())
+                        .unwrap_or("");
                     return Err(redact(&format!("OpenAI: {k} {msg}")));
                 }
                 _ => {}
@@ -231,7 +284,11 @@ pub struct Anthropic {
 
 impl Anthropic {
     pub fn payload(&self, messages: &[Message], images: &[Frame], max_tokens: u32) -> Value {
-        let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect();
+        let system: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect();
         let mut convo: Vec<Value> = messages
             .iter()
             .filter(|m| m.role != "system")
@@ -261,19 +318,29 @@ impl Provider for Anthropic {
     fn name(&self) -> String {
         format!("anthropic:{}", self.model)
     }
-    fn stream(&self, messages: &[Message], images: &[Frame], max_tokens: u32, on_text: &mut OnText) -> Result<Timing, String> {
+    fn stream(
+        &self,
+        messages: &[Message],
+        images: &[Frame],
+        max_tokens: u32,
+        on_text: &mut OnText,
+    ) -> Result<Timing, String> {
         let key = need_key(&self.key, "Anthropic", "ANTHROPIC_API_KEY")?;
         let mut clock = Clock::new();
         let mut r = post_json_stream(
             &format!("{}/messages", self.base),
-            &[("x-api-key", key), ("anthropic-version", "2023-06-01".into())],
+            &[
+                ("x-api-key", key),
+                ("anthropic-version", "2023-06-01".into()),
+            ],
             &self.payload(messages, images, max_tokens),
         )
         .map_err(|e| format!("Anthropic: {e}"))?;
         clock.headers();
         let mut finished = false;
         sse(&mut *r, &mut |d| {
-            let ev: Value = serde_json::from_str(d).map_err(|e| format!("Anthropic: bad event: {e}"))?;
+            let ev: Value =
+                serde_json::from_str(d).map_err(|e| format!("Anthropic: bad event: {e}"))?;
             match ev["type"].as_str().unwrap_or("") {
                 "content_block_delta" if ev["delta"]["type"] == "text_delta" => {
                     if let Some(t) = ev["delta"]["text"].as_str() {
@@ -284,9 +351,16 @@ impl Provider for Anthropic {
                         }
                     }
                 }
-                "message_start" => clock.t.input_tokens = ev["message"]["usage"]["input_tokens"].as_u64(),
+                "message_start" => {
+                    clock.t.input_tokens = ev["message"]["usage"]["input_tokens"].as_u64()
+                }
                 "message_delta" => clock.t.output_tokens = ev["usage"]["output_tokens"].as_u64(),
-                "error" => return Err(format!("Anthropic error: {}", ev["error"]["type"].as_str().unwrap_or("unknown"))),
+                "error" => {
+                    return Err(format!(
+                        "Anthropic error: {}",
+                        ev["error"]["type"].as_str().unwrap_or("unknown")
+                    ));
+                }
                 "message_stop" => {
                     finished = true;
                     return Ok(false);
@@ -321,13 +395,32 @@ impl Gemini {
         let major = model
             .split("gemini-")
             .nth(1)
-            .and_then(|r| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok())
+            .and_then(|r| {
+                r.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u32>()
+                    .ok()
+            })
             .unwrap_or(2);
-        Some(if major < 3 { json!({"thinkingBudget": 0}) } else { json!({"thinkingLevel": "minimal"}) })
+        Some(if major < 3 {
+            json!({"thinkingBudget": 0})
+        } else {
+            json!({"thinkingLevel": "minimal"})
+        })
     }
 
-    pub fn payload(messages: &[Message], images: &[Frame], max_tokens: u32, thinking: Option<&Value>) -> Value {
-        let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect();
+    pub fn payload(
+        messages: &[Message],
+        images: &[Frame],
+        max_tokens: u32,
+        thinking: Option<&Value>,
+    ) -> Value {
+        let system: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect();
         let mut contents: Vec<Value> = messages
             .iter()
             .filter(|m| m.role != "system")
@@ -338,8 +431,10 @@ impl Gemini {
                 contents.push(json!({"role": "user", "parts": []}));
             }
             let last = contents.last_mut().unwrap();
-            let mut parts: Vec<Value> =
-                images.iter().map(|f| json!({"inline_data": {"mime_type": "image/jpeg", "data": f.b64()}})).collect();
+            let mut parts: Vec<Value> = images
+                .iter()
+                .map(|f| json!({"inline_data": {"mime_type": "image/jpeg", "data": f.b64()}}))
+                .collect();
             parts.extend(last["parts"].as_array().cloned().unwrap_or_default());
             last["parts"] = Value::Array(parts);
         }
@@ -362,42 +457,59 @@ impl Provider for Gemini {
     fn space(&self) -> Space {
         Space::Norm1000
     }
-    fn stream(&self, messages: &[Message], images: &[Frame], max_tokens: u32, on_text: &mut OnText) -> Result<Timing, String> {
+    fn stream(
+        &self,
+        messages: &[Message],
+        images: &[Frame],
+        max_tokens: u32,
+        on_text: &mut OnText,
+    ) -> Result<Timing, String> {
         let key = need_key(&self.key, "Gemini", "GEMINI_API_KEY")?;
-        let url = format!("{}/models/{}:streamGenerateContent?alt=sse", self.base, self.model);
+        let url = format!(
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            self.base, self.model
+        );
         loop {
             let thinking = self.thinking.lock().unwrap().clone();
             let mut clock = Clock::new();
             let mut yielded = false;
-            let res = post_json_stream(&url, &[("x-goog-api-key", key.clone())], &Self::payload(messages, images, max_tokens, thinking.as_ref()))
-                .and_then(|mut r| {
-                    clock.headers();
-                    sse(&mut *r, &mut |d| {
-                        let ev: Value = serde_json::from_str(d).map_err(|e| format!("bad event: {e}"))?;
-                        if let Some(err) = ev.get("error") {
-                            return Err(format!("Gemini error: {}", err["status"].as_str().unwrap_or("unknown")));
-                        }
-                        for cand in ev["candidates"].as_array().into_iter().flatten() {
-                            for part in cand["content"]["parts"].as_array().into_iter().flatten() {
-                                if let Some(t) = part["text"].as_str()
-                                    && part["thought"] != json!(true)
-                                    && !t.is_empty()
-                                {
-                                    clock.token();
-                                    yielded = true;
-                                    if !on_text(t) {
-                                        return Ok(false);
-                                    }
+            let res = post_json_stream(
+                &url,
+                &[("x-goog-api-key", key.clone())],
+                &Self::payload(messages, images, max_tokens, thinking.as_ref()),
+            )
+            .and_then(|mut r| {
+                clock.headers();
+                sse(&mut *r, &mut |d| {
+                    let ev: Value =
+                        serde_json::from_str(d).map_err(|e| format!("bad event: {e}"))?;
+                    if let Some(err) = ev.get("error") {
+                        return Err(format!(
+                            "Gemini error: {}",
+                            err["status"].as_str().unwrap_or("unknown")
+                        ));
+                    }
+                    for cand in ev["candidates"].as_array().into_iter().flatten() {
+                        for part in cand["content"]["parts"].as_array().into_iter().flatten() {
+                            if let Some(t) = part["text"].as_str()
+                                && part["thought"] != json!(true)
+                                && !t.is_empty()
+                            {
+                                clock.token();
+                                yielded = true;
+                                if !on_text(t) {
+                                    return Ok(false);
                                 }
                             }
                         }
-                        if let Some(u) = ev.get("usageMetadata") {
-                            clock.t.input_tokens = u["promptTokenCount"].as_u64();
-                            clock.t.output_tokens = u["candidatesTokenCount"].as_u64();
-                        }
-                        Ok(true)
-                    })
-                });
+                    }
+                    if let Some(u) = ev.get("usageMetadata") {
+                        clock.t.input_tokens = u["promptTokenCount"].as_u64();
+                        clock.t.output_tokens = u["candidatesTokenCount"].as_u64();
+                    }
+                    Ok(true)
+                })
+            });
             match res {
                 Ok(()) => return Ok(clock.done()),
                 // Some models reject a thinking setting with HTTP 400: drop it once and retry.
@@ -422,14 +534,20 @@ pub struct Compatible {
 
 impl Compatible {
     pub fn payload(model: &str, messages: &[Message], images: &[Frame], max_tokens: u32) -> Value {
-        let mut out: Vec<Value> = messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect();
+        let mut out: Vec<Value> = messages
+            .iter()
+            .map(|m| json!({"role": m.role, "content": m.content}))
+            .collect();
         if !images.is_empty() {
             if out.last().is_none_or(|m| m["role"] != "user") {
                 out.push(json!({"role": "user", "content": ""}));
             }
             let last = out.last_mut().unwrap();
             let text = last["content"].as_str().unwrap_or("").to_string();
-            let mut parts: Vec<Value> = images.iter().map(|f| json!({"type": "image_url", "image_url": {"url": f.data_url()}})).collect();
+            let mut parts: Vec<Value> = images
+                .iter()
+                .map(|f| json!({"type": "image_url", "image_url": {"url": f.data_url()}}))
+                .collect();
             if !text.is_empty() {
                 parts.push(json!({"type": "text", "text": text}));
             }
@@ -447,19 +565,31 @@ impl Provider for Compatible {
     fn space(&self) -> Space {
         self.space
     }
-    fn stream(&self, messages: &[Message], images: &[Frame], max_tokens: u32, on_text: &mut OnText) -> Result<Timing, String> {
+    fn stream(
+        &self,
+        messages: &[Message],
+        images: &[Frame],
+        max_tokens: u32,
+        on_text: &mut OnText,
+    ) -> Result<Timing, String> {
         let mut headers = Vec::new();
         if let Some(k) = &self.key {
             headers.push(("Authorization", format!("Bearer {k}")));
         } else if self.vendor == "openrouter" {
-            return Err("no OpenRouter API key: add it in Settings or set OPENROUTER_API_KEY".into());
+            return Err(
+                "no OpenRouter API key: add it in Settings or set OPENROUTER_API_KEY".into(),
+            );
         }
         if self.vendor == "openrouter" {
             headers.push(("X-Title", "OpenDive for Windows".to_string()));
         }
         let mut clock = Clock::new();
-        let mut r = post_json_stream(&format!("{}/chat/completions", self.base), &headers, &Self::payload(&self.model, messages, images, max_tokens))
-            .map_err(|e| format!("{}: {e}", self.vendor))?;
+        let mut r = post_json_stream(
+            &format!("{}/chat/completions", self.base),
+            &headers,
+            &Self::payload(&self.model, messages, images, max_tokens),
+        )
+        .map_err(|e| format!("{}: {e}", self.vendor))?;
         clock.headers();
         sse(&mut *r, &mut |d| {
             if d == "[DONE]" {
@@ -467,8 +597,15 @@ impl Provider for Compatible {
             }
             let ev: Value = serde_json::from_str(d).map_err(|e| format!("bad event: {e}"))?;
             if let Some(err) = ev.get("error") {
-                let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
-                return Err(redact(&format!("{} error: {}", self.vendor, msg.chars().take(200).collect::<String>())));
+                let msg = err["message"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| err.to_string());
+                return Err(redact(&format!(
+                    "{} error: {}",
+                    self.vendor,
+                    msg.chars().take(200).collect::<String>()
+                )));
             }
             for ch in ev["choices"].as_array().into_iter().flatten() {
                 if let Some(t) = ch["delta"]["content"].as_str()
@@ -502,10 +639,18 @@ pub struct Fake {
 
 impl Fake {
     pub fn demo() -> Self {
-        Fake { script: None, calls: Mutex::new(Vec::new()), space: Space::Pixels }
+        Fake {
+            script: None,
+            calls: Mutex::new(Vec::new()),
+            space: Space::Pixels,
+        }
     }
     pub fn scripted(replies: &[&str]) -> Self {
-        Fake { script: Some(replies.iter().map(|s| s.to_string()).collect()), calls: Mutex::new(Vec::new()), space: Space::Pixels }
+        Fake {
+            script: Some(replies.iter().map(|s| s.to_string()).collect()),
+            calls: Mutex::new(Vec::new()),
+            space: Space::Pixels,
+        }
     }
     /// One planner reply per turn; turns are separated by a line of `---`.
     /// A UTF-8 byte-order mark (Windows PowerShell's `Set-Content`) is ignored
@@ -527,7 +672,11 @@ impl Fake {
             }
         }
         let turns: Vec<String> = turns.into_iter().filter(|t| !t.trim().is_empty()).collect();
-        Fake { script: Some(turns), calls: Mutex::new(Vec::new()), space: Space::Pixels }
+        Fake {
+            script: Some(turns),
+            calls: Mutex::new(Vec::new()),
+            space: Space::Pixels,
+        }
     }
     pub fn with_space(mut self, s: Space) -> Self {
         self.space = s;
@@ -546,9 +695,16 @@ impl Fake {
             .and_then(|s| s.split_once('x'))
             .and_then(|(a, b)| Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?)))
             .unwrap_or((1280, 720));
-        let turn2 = context.contains("Confirmed commands: ") && !context.contains("Confirmed commands: none");
+        let turn2 = context.contains("Confirmed commands: ")
+            && !context.contains("Confirmed commands: none");
         if context.contains("Mode: guide") {
-            return format!("say \"This is a demo answer. Here is the middle of your screen.\"\npoint {} {} \"Middle\"\ncircle {} {} 60\n", w / 2, h / 2, w / 2, h / 2);
+            return format!(
+                "say \"This is a demo answer. Here is the middle of your screen.\"\npoint {} {} \"Middle\"\ncircle {} {} 60\n",
+                w / 2,
+                h / 2,
+                w / 2,
+                h / 2
+            );
         }
         if turn2 {
             return "done \"Demo finished: that is how a plan looks. Pick a real model in Settings to do real work.\"\n".into();
@@ -565,12 +721,22 @@ impl Fake {
 
 impl Provider for Fake {
     fn name(&self) -> String {
-        if self.script.is_some() { "fake:scripted".into() } else { "fake:demo".into() }
+        if self.script.is_some() {
+            "fake:scripted".into()
+        } else {
+            "fake:demo".into()
+        }
     }
     fn space(&self) -> Space {
         self.space
     }
-    fn stream(&self, messages: &[Message], _images: &[Frame], _max_tokens: u32, on_text: &mut OnText) -> Result<Timing, String> {
+    fn stream(
+        &self,
+        messages: &[Message],
+        _images: &[Frame],
+        _max_tokens: u32,
+        on_text: &mut OnText,
+    ) -> Result<Timing, String> {
         let mut clock = Clock::new();
         let n = {
             let mut c = self.calls.lock().unwrap();
@@ -578,8 +744,16 @@ impl Provider for Fake {
             c.len() - 1
         };
         let text = match &self.script {
-            Some(s) => s.get(n).cloned().unwrap_or_else(|| "done \"script ended\"\n".into()),
-            None => Self::demo_reply(&messages.last().map(|m| m.content.clone()).unwrap_or_default()),
+            Some(s) => s
+                .get(n)
+                .cloned()
+                .unwrap_or_else(|| "done \"script ended\"\n".into()),
+            None => Self::demo_reply(
+                &messages
+                    .last()
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default(),
+            ),
         };
         clock.headers();
         // Small chunks, cut mid-line, as a real stream arrives.
@@ -600,24 +774,45 @@ mod tests {
     use std::sync::Arc;
 
     fn frame() -> Frame {
-        Frame { seq: 1, t: 0.0, width: 2, height: 2, jpeg: Arc::new(vec![1, 2, 3]), region: [0, 0, 2, 2], display: "0".into() }
+        Frame {
+            seq: 1,
+            t: 0.0,
+            width: 2,
+            height: 2,
+            jpeg: Arc::new(vec![1, 2, 3]),
+            region: [0, 0, 2, 2],
+            display: "0".into(),
+        }
     }
 
     #[test]
     fn payloads_put_images_in_the_last_user_turn() {
         let msgs = [Message::system("sys"), Message::user("ctx")];
         let f = [frame()];
-        let o = OpenAI { model: "m".into(), key: None, base: String::new() }.payload(&msgs, &f, 100);
+        let o = OpenAI {
+            model: "m".into(),
+            key: None,
+            base: String::new(),
+        }
+        .payload(&msgs, &f, 100);
         assert_eq!(o["input"][1]["content"][0]["text"], "ctx");
         assert_eq!(o["input"][1]["content"][1]["type"], "input_image");
-        let a = Anthropic { model: "m".into(), key: None, base: String::new() }.payload(&msgs, &f, 100);
+        let a = Anthropic {
+            model: "m".into(),
+            key: None,
+            base: String::new(),
+        }
+        .payload(&msgs, &f, 100);
         assert_eq!(a["system"], "sys");
         assert_eq!(a["messages"][0]["content"][0]["type"], "image");
         assert_eq!(a["messages"][0]["content"][1]["text"], "ctx");
         let g = Gemini::payload(&msgs, &f, 100, Some(&json!({"thinkingLevel": "minimal"})));
         assert_eq!(g["systemInstruction"]["parts"][0]["text"], "sys");
         assert_eq!(g["contents"][0]["parts"][0]["inline_data"]["data"], "AQID");
-        assert_eq!(g["generationConfig"]["thinkingConfig"]["thinkingLevel"], "minimal");
+        assert_eq!(
+            g["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "minimal"
+        );
         let c = Compatible::payload("m", &msgs, &f, 100);
         assert_eq!(c["messages"][1]["content"][0]["type"], "image_url");
         assert_eq!(c["messages"][1]["content"][1]["text"], "ctx");
@@ -626,18 +821,36 @@ mod tests {
     #[test]
     fn registry_and_thinking() {
         let cfg = Config::default();
-        assert_eq!(get_provider("gemini:gemini-3.1-flash-lite", &cfg).unwrap().space(), Space::Norm1000);
-        assert_eq!(get_provider("openrouter:google/gemini-3.1-flash-lite", &cfg).unwrap().space(), Space::Norm1000);
-        assert_eq!(get_provider("ollama:qwen3-vl:8b", &cfg).unwrap().name(), "ollama:qwen3-vl:8b");
+        assert_eq!(
+            get_provider("gemini:gemini-3.1-flash-lite", &cfg)
+                .unwrap()
+                .space(),
+            Space::Norm1000
+        );
+        assert_eq!(
+            get_provider("openrouter:google/gemini-3.1-flash-lite", &cfg)
+                .unwrap()
+                .space(),
+            Space::Norm1000
+        );
+        assert_eq!(
+            get_provider("ollama:qwen3-vl:8b", &cfg).unwrap().name(),
+            "ollama:qwen3-vl:8b"
+        );
         assert!(get_provider("nope:x", &cfg).is_err());
         assert!(get_provider("openai", &cfg).is_err());
-        assert_eq!(Gemini::default_thinking("gemini-2.5-flash"), Some(json!({"thinkingBudget": 0})));
+        assert_eq!(
+            Gemini::default_thinking("gemini-2.5-flash"),
+            Some(json!({"thinkingBudget": 0}))
+        );
         assert_eq!(Gemini::default_thinking("gemini-3.5-pro"), None);
     }
 
     #[test]
     fn fake_script_file() {
-        let f = Fake::from_script_text("\u{feff}open \"notepad\"\r\nwait 500\r\n---\r\ndone \"ok\"\r\n");
+        let f = Fake::from_script_text(
+            "\u{feff}open \"notepad\"\r\nwait 500\r\n---\r\ndone \"ok\"\r\n",
+        );
         let mut got = Vec::new();
         for _ in 0..3 {
             let mut t = String::new();

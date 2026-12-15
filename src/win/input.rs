@@ -6,9 +6,11 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
@@ -20,7 +22,11 @@ pub const TAG: usize = 0x4646_414C;
 
 fn send(inputs: &[INPUT]) -> Result<(), String> {
     let n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-    if n as usize == inputs.len() { Ok(()) } else { Err("input was blocked (another app may be elevated: run OpenDive as administrator to control it)".into()) }
+    if n as usize == inputs.len() {
+        Ok(())
+    } else {
+        Err("input was blocked (another app may be elevated: run OpenDive as administrator to control it)".into())
+    }
 }
 
 /// Largest scroll in wheel units (a hundred notches of 120).
@@ -29,7 +35,16 @@ pub const MAX_SCROLL: i32 = 12_000;
 fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: TAG } },
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: data as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: TAG,
+            },
+        },
     }
 }
 
@@ -41,7 +56,18 @@ fn key(vk: u16, up: bool, extended: bool) -> INPUT {
     if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: TAG } } }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: TAG,
+            },
+        },
+    }
 }
 
 fn unicode(unit: u16, up: bool) -> INPUT {
@@ -49,7 +75,18 @@ fn unicode(unit: u16, up: bool) -> INPUT {
     if up {
         flags |= KEYEVENTF_KEYUP;
     }
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: TAG } } }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: TAG,
+            },
+        },
+    }
 }
 
 fn buttons(b: Button) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
@@ -75,7 +112,13 @@ fn vk(name: &str) -> Result<u16, String> {
 /// would turn into shortcuts.
 pub fn user_holds_modifier(ours: &BTreeSet<String>) -> Option<&'static str> {
     // VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN
-    let checks: [(i32, &str, &str); 5] = [(0x10, "shift", "shift"), (0x11, "ctrl", "control"), (0x12, "alt", "option"), (0x5B, "win", "cmd"), (0x5C, "win", "cmd")];
+    let checks: [(i32, &str, &str); 5] = [
+        (0x10, "shift", "shift"),
+        (0x11, "ctrl", "control"),
+        (0x12, "alt", "option"),
+        (0x5B, "win", "cmd"),
+        (0x5C, "win", "cmd"),
+    ];
     for (code, label, name) in checks {
         let down = unsafe { GetAsyncKeyState(code) } as u16 & 0x8000 != 0;
         if down && !ours.iter().any(|k| k.trim_start_matches("right") == name) {
@@ -175,7 +218,10 @@ impl Input {
     /// Press a combo: modifiers down in order, the key, then up in reverse.
     pub fn press(&self, keys: &[String]) -> Result<(), String> {
         self.guard()?;
-        let codes: Vec<(u16, bool)> = keys.iter().map(|k| Ok((vk(k)?, is_extended(k)))).collect::<Result<_, String>>()?;
+        let codes: Vec<(u16, bool)> = keys
+            .iter()
+            .map(|k| Ok((vk(k)?, is_extended(k))))
+            .collect::<Result<_, String>>()?;
         let mut ev: Vec<INPUT> = codes.iter().map(|&(c, e)| key(c, false, e)).collect();
         ev.extend(codes.iter().rev().map(|&(c, e)| key(c, true, e)));
         send(&ev)

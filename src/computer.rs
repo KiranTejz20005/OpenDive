@@ -20,13 +20,25 @@ pub trait Computer: Send {
         None
     }
     /// Run one command (coordinates in `frame` pixels).
-    fn execute(&mut self, cmd: &Command, frame: &Frame, table: Option<&ElementTable>) -> Result<(), String>;
+    fn execute(
+        &mut self,
+        cmd: &Command,
+        frame: &Frame,
+        table: Option<&ElementTable>,
+    ) -> Result<(), String>;
     /// A full-resolution crop of a frame region, as its own frame.
     fn inspect(&mut self, frame: &Frame, x: i64, y: i64, w: i64, h: i64) -> Result<Frame, String>;
     /// Release every held key and button; returns what was released.
     fn release_all(&mut self) -> Vec<String>;
     /// Draw where a command acts (or would act, in dry run).
-    fn show(&mut self, _cmd: &Command, _frame: &Frame, _table: Option<&ElementTable>, _dry_run: bool) {}
+    fn show(
+        &mut self,
+        _cmd: &Command,
+        _frame: &Frame,
+        _table: Option<&ElementTable>,
+        _dry_run: bool,
+    ) {
+    }
     /// Clear the overlay drawings.
     fn clear_overlay(&mut self) {}
     /// Wait until the screen changes; false on timeout.
@@ -41,10 +53,26 @@ pub trait Computer: Send {
 }
 
 /// Turn a captured screen image into the frame the model sees.
-pub fn make_frame(img: &Rgb, region: [i32; 4], display: &str, seq: u64, t: f64, max_edge: usize, quality: u8) -> Result<Frame, String> {
+pub fn make_frame(
+    img: &Rgb,
+    region: [i32; 4],
+    display: &str,
+    seq: u64,
+    t: f64,
+    max_edge: usize,
+    quality: u8,
+) -> Result<Frame, String> {
     let small = downscale(img, max_edge);
     let jpeg = encode_jpeg(&small, quality)?;
-    Ok(Frame { seq, t, width: small.width as u32, height: small.height as u32, jpeg: Arc::new(jpeg), region, display: display.into() })
+    Ok(Frame {
+        seq,
+        t,
+        width: small.width as u32,
+        height: small.height as u32,
+        jpeg: Arc::new(jpeg),
+        region,
+        display: display.into(),
+    })
 }
 
 /// A blank 1920x1080 screen with one fake button; records what it is asked to do.
@@ -68,14 +96,29 @@ impl Default for FakeComputer {
                 screen.data[i + 2] = 160;
             }
         }
-        FakeComputer { screen, log: Vec::new(), held: Vec::new(), elements: Vec::new(), start: Instant::now(), seq: 0 }
+        FakeComputer {
+            screen,
+            log: Vec::new(),
+            held: Vec::new(),
+            elements: Vec::new(),
+            start: Instant::now(),
+            seq: 0,
+        }
     }
 }
 
 impl Computer for FakeComputer {
     fn frame(&mut self, max_edge: usize, quality: u8) -> Result<Frame, String> {
         self.seq += 1;
-        make_frame(&self.screen, [0, 0, 1920, 1080], "0", self.seq, self.start.elapsed().as_secs_f64(), max_edge, quality)
+        make_frame(
+            &self.screen,
+            [0, 0, 1920, 1080],
+            "0",
+            self.seq,
+            self.start.elapsed().as_secs_f64(),
+            max_edge,
+            quality,
+        )
     }
     fn cursor(&self) -> Option<(i32, i32)> {
         Some((960, 540))
@@ -84,9 +127,19 @@ impl Computer for FakeComputer {
         if self.elements.is_empty() {
             return None;
         }
-        Some(ElementTable::build("fake".into(), frame.width, frame.height, self.elements.clone()))
+        Some(ElementTable::build(
+            "fake".into(),
+            frame.width,
+            frame.height,
+            self.elements.clone(),
+        ))
     }
-    fn execute(&mut self, cmd: &Command, _frame: &Frame, _table: Option<&ElementTable>) -> Result<(), String> {
+    fn execute(
+        &mut self,
+        cmd: &Command,
+        _frame: &Frame,
+        _table: Option<&ElementTable>,
+    ) -> Result<(), String> {
         self.log.push(cmd.raw.clone());
         if let crate::commands::Verb::Hold(k) = &cmd.verb {
             self.held.push(crate::safety::hold_name(k));
@@ -97,8 +150,18 @@ impl Computer for FakeComputer {
         let (sx, sy) = frame.to_screen(x, y);
         let sw = frame.scale_len(w).max(1) as usize;
         let sh = frame.scale_len(h).max(1) as usize;
-        let crop = self.screen.crop(sx.max(0) as usize, sy.max(0) as usize, sw, sh);
-        make_frame(&crop, [sx, sy, crop.width as i32, crop.height as i32], "inspect", frame.seq, frame.t, 1280, 80)
+        let crop = self
+            .screen
+            .crop(sx.max(0) as usize, sy.max(0) as usize, sw, sh);
+        make_frame(
+            &crop,
+            [sx, sy, crop.width as i32, crop.height as i32],
+            "inspect",
+            frame.seq,
+            frame.t,
+            1280,
+            80,
+        )
     }
     fn release_all(&mut self) -> Vec<String> {
         std::mem::take(&mut self.held)

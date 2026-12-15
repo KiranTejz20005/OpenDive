@@ -14,8 +14,9 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::core::PCWSTR;
 
@@ -98,7 +99,10 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 interrupt();
             }
             // Releasing Ctrl first also ends push to talk.
-            if up && (k.vkCode == 0x11 || k.vkCode == 0xA2 || k.vkCode == 0xA3) && TALKING.swap(false, Ordering::SeqCst) {
+            if up
+                && (k.vkCode == 0x11 || k.vkCode == 0xA2 || k.vkCode == 0xA3)
+                && TALKING.swap(false, Ordering::SeqCst)
+            {
                 emit(HookEvent::TalkUp);
             }
         }
@@ -111,7 +115,10 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let injected = m.flags & LLMHF_INJECTED != 0;
         let msg = wparam.0 as u32;
-        if !(injected && m.dwExtraInfo == TAG) && !injected && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        if !(injected && m.dwExtraInfo == TAG)
+            && !injected
+            && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+        {
             interrupt();
         }
     }
@@ -144,5 +151,7 @@ pub fn start(signals: Signals, events: Sender<HookEvent>) -> bool {
             HOOK_ALIVE.store(false, Ordering::SeqCst);
         })
         .expect("hook thread");
-    ready_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or(false)
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap_or(false)
 }

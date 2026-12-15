@@ -29,17 +29,23 @@ function NotepadText {
     if (-not $p) { return $null }
     $A = [System.Windows.Automation.AutomationElement]
     $root = $A::FromHandle($p.MainWindowHandle)
+    # Classic Notepad has an Edit control; the newer one a Document with a
+    # text pattern. Read every candidate and keep the longest text.
+    $best = ""
     foreach ($t in @([System.Windows.Automation.ControlType]::Document, [System.Windows.Automation.ControlType]::Edit)) {
         $c = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $t)
-        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c)
-        if ($el) {
-            $vp = $null
-            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) { return $vp.Current.Value }
+        foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $c)) {
             $tp = $null
-            if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) { return $tp.DocumentRange.GetText(-1) }
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+                $v = $tp.DocumentRange.GetText(-1); if ($v.Length -gt $best.Length) { $best = $v }
+            }
+            $vp = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                $v = $vp.Current.Value; if ($v.Length -gt $best.Length) { $best = $v }
+            }
         }
     }
-    return ""
+    return $best
 }
 
 # 1. The basics.
@@ -148,8 +154,8 @@ public static class W {
 Write-Host "Windows of the tray app: $([W]::ClassesOf([uint32]$p.Id) -join ', ')"
 $applog = Join-Path $env:OPENDIVE_HOME "opendive.log"
 if (Test-Path $applog) { Write-Host "App log:"; Get-Content $applog | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" } }
-Check "tray window exists" ([W]::FindWindow("OpenDiveTray", $null) -ne [IntPtr]::Zero) ""
-Check "overlay window exists" ([W]::FindWindow("OpenDiveOverlay", $null) -ne [IntPtr]::Zero) ""
+Check "tray window exists" ([W]::FindWindow("OpenDiveTray", [NullString]::Value) -ne [IntPtr]::Zero) ""
+Check "overlay window exists" ([W]::FindWindow("OpenDiveOverlay", [NullString]::Value) -ne [IntPtr]::Zero) ""
 if (-not $p.HasExited) {
     $mb = [math]::Round((Get-Process -Id $p.Id).WorkingSet64 / 1MB, 1)
     Write-Host "Tray app memory (working set): $mb MB"

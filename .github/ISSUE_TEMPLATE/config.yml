@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security report
+    url: https://github.com/KiranTejz20005/OpenDive/security/advisories/new
+    about: Please report security issues privately, not as a public issue.
+  - name: Releases and downloads
+    url: https://github.com/KiranTejz20005/OpenDive/releases
+    about: Get opendive.exe and checksums for Windows.

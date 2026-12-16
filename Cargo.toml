@@ -5,6 +5,12 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 description = "OpenDive: talk, it clicks. A lightweight Windows voice and screen agent in Rust."
+repository = "https://github.com/KiranTejz20005/OpenDive"
+homepage = "https://kirantejz20005.github.io/OpenDive/"
+readme = "README.md"
+authors = ["Kiran Teja"]
+keywords = ["windows", "voice", "agent", "automation", "mcp"]
+categories = ["command-line-utilities"]
 publish = false
 default-run = "opendive"
 

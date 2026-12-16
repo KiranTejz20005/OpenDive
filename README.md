@@ -2,6 +2,10 @@
 
 # OpenDive
 
+[![CI](https://github.com/KiranTejz20005/OpenDive/actions/workflows/ci.yml/badge.svg)](https://github.com/KiranTejz20005/OpenDive/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/KiranTejz20005/OpenDive)](https://github.com/KiranTejz20005/OpenDive/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Talk, it clicks. OpenDive is a voice and screen agent for Windows, in one small Rust program.
 
 Hold **Ctrl+Space**, say what you want ("open Notepad and write a shopping list", "turn on dark mode"), let go. OpenDive looks at your screen, plans one command per line, and clicks and types for you. Press **Esc twice** to stop it at any time.
@@ -11,11 +15,11 @@ Hold **Ctrl+Space**, say what you want ("open Notepad and write a shopping list"
 - Risky steps (send, delete, pay, passwords, shell commands) ask first.
 - API keys live in Windows Credential Manager, never in a file.
 
-A landing page is in [`docs/`](docs/index.html).
+**Site:** [kirantejz20005.github.io/OpenDive](https://kirantejz20005.github.io/OpenDive/) · **Code:** this repo
 
 ## Quick start
 
-1. Download `opendive.exe` (or build it, below) and put it anywhere.
+1. Download [`opendive.exe`](https://github.com/KiranTejz20005/OpenDive/releases/latest/download/opendive.exe) from the [latest release](https://github.com/KiranTejz20005/OpenDive/releases/latest) (or the zip / `SHA256SUMS.txt` there), or build it below.
 2. Run it. A tray icon appears and a short welcome explains the keys.
 3. Add a model key from the tray menu (**API keys…**), where a Test button checks each key, or from a terminal:
 
@@ -29,6 +33,8 @@ A landing page is in [`docs/`](docs/index.html).
 No key yet? `opendive demo` runs a dry run with a built-in demo model on a blank fake screen.
 
 `opendive.exe` is a console program. Started from Explorer or the Start menu it hides its own console and runs in the tray; started from a terminal it prints there.
+
+> **Platform:** OpenDive is a Windows app (Win32 APIs). There is no Linux or macOS GUI build. CI still runs `cargo test` on Linux for the shared logic.
 
 ## Modes
 
@@ -155,8 +161,12 @@ These need a real Windows PC and are not covered by CI:
 
 Not built yet: realtime voice backends (live mode uses a voice detector plus speech to text), a separate pointer model (`point "…"` is refused; the planner uses coordinates or `#N` elements), and MCP over HTTP (stdio only).
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please follow the [Code of Conduct](CODE_OF_CONDUCT.md). Security issues go through [SECURITY.md](SECURITY.md), not public issues.
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 The bundled [Geist](https://vercel.com/font) font (assets/fonts) is © Vercel, under the SIL Open Font License 1.1 ([OFL.txt](assets/fonts/OFL.txt)).

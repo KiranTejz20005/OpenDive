@@ -1,2 +1,15 @@
 /target
 *.zip
+*.exe
+!assets/**
+.DS_Store
+Thumbs.db
+*.pdb
+*.ilk
+.idea/
+.vscode/
+*.swp
+*.swo
+.env
+.env.*
+!.env.example

@@ -1,4 +1,4 @@
-//! OpenDive for Windows: a voice and screen agent in one small Rust binary.
+//! OpenDive: a voice and screen agent for Windows and Linux in one small Rust binary.
 pub mod audio;
 pub mod bench;
 pub mod brain;
@@ -23,3 +23,5 @@ pub mod tasks;
 pub mod theme;
 #[cfg(windows)]
 pub mod win;
+#[cfg(target_os = "linux")]
+pub mod linux;

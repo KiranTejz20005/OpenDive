@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "OpenDive: talk, it clicks. A lightweight Windows voice and screen agent in Rust."
+description = "OpenDive: talk, it clicks. A lightweight voice and screen agent for Windows and Linux, in Rust."
 repository = "https://github.com/KiranTejz20005/OpenDive"
 homepage = "https://kirantejz20005.github.io/OpenDive/"
 readme = "README.md"
 authors = ["Kiran Teja"]
-keywords = ["windows", "voice", "agent", "automation", "mcp"]
+keywords = ["windows", "linux", "voice", "agent", "mcp"]
 categories = ["command-line-utilities"]
 publish = false
 default-run = "opendive"
@@ -63,6 +63,13 @@ windows = { version = "=0.101.0", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust X11 protocol: screen capture, synthetic input (XTEST), monitors
+# (RandR) and the global key listener (RECORD). No C libraries to link.
+x11rb = { version = "0.13", features = ["xtest", "randr", "record", "shm", "shape"] }
+# Pure-Rust TrueType rasterizer: the overlay draws its text in the bundled Geist.
+fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 
 [profile.release]
 opt-level = "s"

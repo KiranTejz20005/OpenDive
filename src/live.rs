@@ -102,6 +102,8 @@ pub fn run_live(
             "Just say what you want."
         }
     ));
+    // Open the planner's (and speech to text's) connection before the first words.
+    crate::providers::warm(&cfg);
     let mut agent = Agent::new(
         cfg.clone(),
         provider,
@@ -120,8 +122,14 @@ pub fn run_live(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         for ev in vad.feed(&pcm) {
-            let VadEvent::End(utterance) = ev else {
-                continue;
+            let utterance = match ev {
+                // Speech began: warm the connections while the person talks
+                // (at most once per host every 20 s).
+                VadEvent::Start => {
+                    crate::providers::warm(&cfg);
+                    continue;
+                }
+                VadEvent::End(u) => u,
             };
             if utterance.len() < 4000 {
                 continue; // under a quarter second: a click or a cough

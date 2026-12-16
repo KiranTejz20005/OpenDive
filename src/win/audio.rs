@@ -78,13 +78,28 @@ impl Mic {
                             break;
                         }
                         hd.dwFlags = flags & !WHDR_DONE;
+                        hd.dwBytesRecorded = 0; // so the drain below can't send it twice
                         waveInAddBuffer(h, hd, size);
                         next = (next + 1) % BUFFERS;
                     } else {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
+                // Reset hands back every queued buffer, the half-filled one
+                // too; send what they hold, in order, so the last word of a
+                // push to talk is not cut off.
                 waveInReset(h);
+                for k in 0..BUFFERS {
+                    let i = (next + k) % BUFFERS;
+                    let hd = &hdrs[i];
+                    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+                    let flags = std::ptr::addr_of!(hd.dwFlags).read_unaligned();
+                    let rec = std::ptr::addr_of!(hd.dwBytesRecorded).read_unaligned();
+                    let n = (rec as usize / 2).min(CHUNK);
+                    if flags & WHDR_DONE != 0 && n > 0 && tx.send(bufs[i][..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
                 for hd in hdrs.iter_mut() {
                     waveInUnprepareHeader(h, hd, size);
                 }

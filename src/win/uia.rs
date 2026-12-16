@@ -4,30 +4,43 @@
 //! COM objects stay on one worker thread; the agent talks to it by message.
 //! Password fields are listed as fields but their value is never read.
 
+use std::mem::ManuallyDrop;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, VARIANT_FALSE};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_EMPTY, VariantClear};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationCacheRequest,
-    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    CUIAutomation, CUIAutomation8, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomation2,
+    IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationTogglePattern, TreeScope_Descendants, TreeScope_Element,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_SelectionItemPatternId,
+    UIA_TogglePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-use windows::core::BSTR;
+use windows::core::{BSTR, Interface};
 
 use crate::elements::Element;
 
 pub const MAX_ELEMENTS: usize = 600;
+
+/// How long the agent waits for a read before going on without elements.
+const READ_WAIT: Duration = Duration::from_millis(1500);
+/// UI Automation gives up on one cross-process call after this long, so a huge
+/// web page can't keep the worker busy (and the next press waiting) for the
+/// default 20 s after the agent stopped waiting.
+const CALL_TIMEOUT_MS: u32 = 1200;
+/// Field values cost a cross-process call each; past this much of a read the
+/// rest are skipped (their names and positions still come from the cache).
+const VALUE_BUDGET: Duration = Duration::from_millis(250);
 
 pub fn role(control_type: i32) -> &'static str {
     match control_type {
@@ -78,13 +91,32 @@ pub enum Op {
 }
 
 enum Req {
-    /// Read the foreground window: (screen region, frame size).
-    Read([i32; 4], (u32, u32), Sender<Vec<Element>>),
+    /// Read the foreground window: (screen region, frame size). With `adopt`
+    /// false the elements are staged and only become the ones `Act` uses
+    /// after `Adopt` (a read started early that the agent may not use).
+    Read {
+        region: [i32; 4],
+        frame: (u32, u32),
+        adopt: bool,
+        reply: Sender<Vec<Element>>,
+    },
+    Adopt,
     Act(usize, Op, Sender<Result<(), String>>),
+    /// Drop the element references held for `Act` (between tasks).
+    Forget,
+    /// Load UI Automation's proxies now, so the first real read is not the slow one.
+    Warm,
 }
 
 pub struct Uia {
     tx: Sender<Req>,
+}
+
+/// A read started before the agent asked for it (see `Uia::prefetch`).
+pub struct Pending {
+    pub key: ([i32; 4], (u32, u32)),
+    rx: Receiver<Vec<Element>>,
+    sent: Instant,
 }
 
 fn s(b: windows::core::Result<BSTR>) -> String {
@@ -94,16 +126,58 @@ fn s(b: windows::core::Result<BSTR>) -> String {
 struct Worker {
     automation: IUIAutomation,
     cache: IUIAutomationCacheRequest,
+    /// Control view and not offscreen, filtered inside UI Automation so
+    /// offscreen elements are never marshalled to us.
+    cond: Option<IUIAutomationCondition>,
     last: Vec<IUIAutomationElement>,
+    staged: Option<Vec<IUIAutomationElement>>,
+}
+
+/// A VARIANT's string, freeing it either way.
+fn variant_string(mut v: VARIANT) -> Option<String> {
+    unsafe {
+        let inner = &mut v.Anonymous.Anonymous;
+        let out = if inner.vt == VT_BSTR {
+            let b = ManuallyDrop::take(&mut inner.Anonymous.bstrVal);
+            inner.vt = VT_EMPTY;
+            Some(String::from_utf16_lossy(&b))
+        } else {
+            None
+        };
+        let _ = VariantClear(&mut v);
+        out
+    }
+}
+
+fn bool_variant(b: bool) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        let inner = &mut v.Anonymous.Anonymous;
+        inner.vt = VT_BOOL;
+        inner.Anonymous.boolVal = if b {
+            windows::Win32::Foundation::VARIANT_TRUE
+        } else {
+            VARIANT_FALSE
+        };
+    }
+    v
 }
 
 impl Worker {
     fn new() -> Result<Self, String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // CUIAutomation8 (Windows 8+) has call timeouts; the old class is the fallback.
             let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| format!("UI Automation: {e}"))?;
+                match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
+                    Ok(a) => a,
+                    Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|e| format!("UI Automation: {e}"))?,
+                };
+            if let Ok(a2) = automation.cast::<IUIAutomation2>() {
+                let _ = a2.SetTransactionTimeout(CALL_TIMEOUT_MS);
+                let _ = a2.SetConnectionTimeout(CALL_TIMEOUT_MS);
+            }
             let cache = automation.CreateCacheRequest().map_err(|e| e.to_string())?;
             for p in [
                 UIA_ControlTypePropertyId,
@@ -120,16 +194,55 @@ impl Worker {
             cache
                 .SetTreeScope(TreeScope_Element)
                 .map_err(|e| e.to_string())?;
+            let cond = automation.ControlViewCondition().ok().map(|view| {
+                automation
+                    .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &bool_variant(false))
+                    .and_then(|on| automation.CreateAndCondition(&view, &on))
+                    .unwrap_or(view)
+            });
             Ok(Worker {
                 automation,
                 cache,
+                cond,
                 last: Vec::new(),
+                staged: None,
             })
         }
     }
 
-    fn read(&mut self, region: [i32; 4], frame: (u32, u32)) -> Vec<Element> {
-        self.last.clear();
+    /// Touch UI Automation once (proxies, the connection to the front app).
+    fn warm(&self) {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if !hwnd.is_invalid()
+                && let Ok(el) = self.automation.ElementFromHandle(hwnd)
+            {
+                let _ = el.CurrentName();
+            }
+        }
+    }
+
+    /// Read the front window. `adopt` makes the result the one `act` uses at
+    /// once; otherwise it waits in `staged` for `Adopt`.
+    fn read(&mut self, region: [i32; 4], frame: (u32, u32), adopt: bool) -> Vec<Element> {
+        self.staged = None;
+        let mut found: Vec<IUIAutomationElement> = Vec::new();
+        let out = self.read_into(region, frame, &mut found);
+        if adopt {
+            self.last = found;
+        } else {
+            self.staged = Some(found);
+        }
+        out
+    }
+
+    fn read_into(
+        &self,
+        region: [i32; 4],
+        frame: (u32, u32),
+        found: &mut Vec<IUIAutomationElement>,
+    ) -> Vec<Element> {
+        let t0 = Instant::now();
         let mut out = Vec::new();
         unsafe {
             let hwnd: HWND = GetForegroundWindow();
@@ -139,10 +252,10 @@ impl Worker {
             let Ok(root) = self.automation.ElementFromHandle(hwnd) else {
                 return out;
             };
-            let Ok(cond) = self.automation.ControlViewCondition() else {
+            let Some(cond) = self.cond.as_ref() else {
                 return out;
             };
-            let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, &cond, &self.cache) else {
+            let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, cond, &self.cache) else {
                 return out;
             };
             let n = all.Length().unwrap_or(0).min(4000);
@@ -166,16 +279,15 @@ impl Worker {
                     continue;
                 }
                 let password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
-                let value = if !password && matches!(role, "field" | "combobox" | "slider") {
-                    el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .and_then(|p| p.CurrentValue())
+                let value = if !password
+                    && matches!(role, "field" | "combobox" | "slider")
+                    && t0.elapsed() < VALUE_BUDGET
+                {
+                    // One call for the value property, not two (pattern, then value).
+                    el.GetCurrentPropertyValue(UIA_ValueValuePropertyId)
                         .ok()
-                        .map(|v| {
-                            String::from_utf16_lossy(&v)
-                                .chars()
-                                .take(200)
-                                .collect::<String>()
-                        })
+                        .and_then(variant_string)
+                        .map(|v| v.chars().take(200).collect::<String>())
                         .filter(|v| !v.is_empty())
                 } else if password {
                     Some("(password)".into())
@@ -197,9 +309,9 @@ impl Worker {
                     y: ((r.top - region[1]) as f64 * sy).round() as i32,
                     w: (w as f64 * sx).round() as i32,
                     h: (h as f64 * sy).round() as i32,
-                    handle: self.last.len(),
+                    handle: found.len(),
                 });
-                self.last.push(el);
+                found.push(el);
             }
         }
         out
@@ -277,12 +389,35 @@ fn worker(rx: Receiver<Req>) {
     let mut w = Worker::new().ok();
     for req in rx {
         match req {
-            Req::Read(region, frame, reply) => {
+            Req::Read {
+                region,
+                frame,
+                adopt,
+                reply,
+            } => {
                 let _ = reply.send(
                     w.as_mut()
-                        .map(|w| w.read(region, frame))
+                        .map(|w| w.read(region, frame, adopt))
                         .unwrap_or_default(),
                 );
+            }
+            Req::Adopt => {
+                if let Some(w) = w.as_mut()
+                    && let Some(s) = w.staged.take()
+                {
+                    w.last = s;
+                }
+            }
+            Req::Forget => {
+                if let Some(w) = w.as_mut() {
+                    w.last = Vec::new();
+                    w.staged = None;
+                }
+            }
+            Req::Warm => {
+                if let Some(w) = w.as_ref() {
+                    w.warm();
+                }
             }
             Req::Act(h, op, reply) => {
                 let _ = reply.send(
@@ -309,11 +444,54 @@ impl Uia {
     /// (a huge web page), returning none.
     pub fn read(&self, region: [i32; 4], frame: (u32, u32)) -> Vec<Element> {
         let (tx, rx) = channel();
-        if self.tx.send(Req::Read(region, frame, tx)).is_err() {
+        let req = Req::Read {
+            region,
+            frame,
+            adopt: true,
+            reply: tx,
+        };
+        if self.tx.send(req).is_err() {
             return Vec::new();
         }
-        rx.recv_timeout(Duration::from_millis(1500))
-            .unwrap_or_default()
+        rx.recv_timeout(READ_WAIT).unwrap_or_default()
+    }
+
+    /// Start reading now (while the screenshot is scaled and encoded); `finish`
+    /// collects it. Until then the elements a press uses stay the old ones.
+    pub fn prefetch(&self, region: [i32; 4], frame: (u32, u32)) -> Option<Pending> {
+        let (tx, rx) = channel();
+        let req = Req::Read {
+            region,
+            frame,
+            adopt: false,
+            reply: tx,
+        };
+        self.tx.send(req).ok()?;
+        Some(Pending {
+            key: (region, frame),
+            rx,
+            sent: Instant::now(),
+        })
+    }
+
+    /// The elements of a `prefetch`, now the ones presses act on. Waits at most
+    /// what is left of the 1.5 s a read gets.
+    pub fn finish(&self, p: Pending) -> Vec<Element> {
+        let left = READ_WAIT.saturating_sub(p.sent.elapsed());
+        let list = p.rx.recv_timeout(left).unwrap_or_default();
+        // Queued after the read, so it lands even when the read is late.
+        let _ = self.tx.send(Req::Adopt);
+        list
+    }
+
+    /// Drop element references between tasks (the worker thread stays).
+    pub fn forget(&self) {
+        let _ = self.tx.send(Req::Forget);
+    }
+
+    /// Load UI Automation ahead of the first read.
+    pub fn warm(&self) {
+        let _ = self.tx.send(Req::Warm);
     }
 
     pub fn act(&self, handle: usize, op: Op) -> Result<(), String> {

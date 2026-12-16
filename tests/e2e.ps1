@@ -11,6 +11,10 @@ $env:OPENDIVE_HOME = Join-Path $work "home"
 New-Item -ItemType Directory -Force $env:OPENDIVE_HOME | Out-Null
 '{"onboarded": true, "mode": "drive", "decider": "local", "log_runs": true}' | Set-Content -Encoding utf8 (Join-Path $env:OPENDIVE_HOME "config.json")
 $failed = @()
+# Speed numbers for the CI log; informational, never a failure.
+function Timing($name, $ms) {
+    if ($null -ne $ms) { Write-Host ("TIMING {0}: {1:N0} ms" -f $name, [double]$ms) }
+}
 function Check($name, $ok, $detail) {
     if ($ok) { Write-Host "PASS  $name" } else { Write-Host "FAIL  $name  $detail"; $script:failed += $name }
 }
@@ -59,9 +63,17 @@ $demo = & $Exe demo | Out-String
 Check "demo" ($demo -match "done") $demo
 
 # 2. Bench: real screen capture and JPEG encoding.
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 $bench = & $Exe bench 5 | Out-String
+$benchCode = $LASTEXITCODE
+$sw.Stop()
 Write-Host $bench
-Check "bench captures" ($LASTEXITCODE -eq 0 -and $bench -match "capture") $bench
+Check "bench captures" ($benchCode -eq 0 -and $bench -match "capture") $bench
+if ($bench -match "median ([\d.]+) ms, worst ([\d.]+) ms") {
+    Timing "bench_capture_median" $Matches[1]
+    Timing "bench_capture_worst" $Matches[2]
+}
+Timing "bench_process_total" $sw.ElapsedMilliseconds
 
 # 3. A real task in Drive mode: open Notepad and type into it.
 Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -75,15 +87,49 @@ wait 500
 ---
 done "Typed the greeting in Notepad."
 '@ | Set-Content -Encoding utf8 $script1
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 $out = & $Exe run "open notepad and type a greeting" --mode drive --provider "fake:script:$script1" 2>&1 | Out-String
+$driveCode = $LASTEXITCODE
+$sw.Stop()
 Write-Host $out
+# Includes the script's own 3 s of waits.
+Timing "drive_notepad_task_with_waits" $sw.ElapsedMilliseconds
 Shot "after-notepad"
 $text = NotepadText
 Write-Host "Notepad says: [$text]"
 Get-Process notepad -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "notepad pid $($_.Id) window '$($_.MainWindowTitle)'" }
-Check "drive task exit code" ($LASTEXITCODE -eq 0) $out
+Check "drive task exit code" ($driveCode -eq 0) $out
 Check "notepad opened" ($null -ne $text) ""
 Check "text typed into notepad" ($text -like "*Hello from OpenDive e2e*") "got [$text]"
+
+# 3b. Timing probe: the same kind of task with no scripted waits, so the
+# number is OpenDive's own time (launch Notepad, type, settle, finish).
+# Informational: it prints numbers and what Notepad got, and never fails.
+Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 500
+$probe = Join-Path $work "probe.txt"
+@'
+open "notepad"
+type "OpenDive timing probe"
+---
+done "Typed the probe."
+'@ | Set-Content -Encoding utf8 $probe
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$probeOut = & $Exe run "timing probe" --mode drive --provider "fake:script:$probe" 2>&1 | Out-String
+$sw.Stop()
+Write-Host $probeOut
+Timing "drive_open_type_done_total" $sw.ElapsedMilliseconds
+if ($probeOut -match "first action[^\d]*([\d.]+)\s*(ms|s)\b") {
+    $v = [double]$Matches[1]; if ($Matches[2] -eq "s") { $v *= 1000 }
+    Timing "drive_first_action" $v
+}
+$probeText = NotepadText
+Write-Host "INFO timing probe text in Notepad: [$probeText]"
+Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 300
+# The safety check below types into a fresh Notepad, as before.
+Start-Process notepad
+Start-Sleep -Seconds 2
 
 # 4. The safety gate: a dangerous shell line typed in pieces is refused.
 $script2 = Join-Path $work "danger.txt"

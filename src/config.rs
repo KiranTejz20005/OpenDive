@@ -213,7 +213,16 @@ type KeyReader = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 static KEY_STORE: OnceLock<KeyReader> = OnceLock::new();
 static SEEN_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Install the OS key store (Windows Credential Manager).
+/// Where a person adds a key on this OS, for error messages.
+pub fn add_key_hint(vendor: &str) -> String {
+    if cfg!(windows) {
+        "Open Settings > API keys from the tray menu and add one".to_string()
+    } else {
+        format!("Run `opendive key set {vendor}` and paste one")
+    }
+}
+
+/// Install the OS key store (Windows Credential Manager, or the Linux keyring).
 pub fn set_key_store(f: KeyReader) {
     let _ = KEY_STORE.set(f);
 }
@@ -396,9 +405,7 @@ impl Config {
     pub fn missing_key(&self) -> Option<String> {
         let v = split_spec(&self.provider).0;
         if needs_key(&v) && self.api_key(&v).is_none() {
-            Some(format!(
-                "No API key for {v}. Open Settings > API keys from the tray menu and add one."
-            ))
+            Some(format!("No API key for {v}. {}.", add_key_hint(&v)))
         } else {
             None
         }

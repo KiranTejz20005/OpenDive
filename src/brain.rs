@@ -195,7 +195,16 @@ pub struct Agent<'a> {
     recording: Option<Recording>,
     /// Last successful mutating command, cleared by settle.
     last_mutation: Option<LastMutation>,
+    /// The screen as settle left it, for the next turn (no second screenshot).
+    settled: Option<Frame>,
 }
+
+/// How long settle waits for an input's effect to show.
+const SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Extra time for a change to finish drawing, when the computer could only
+/// say that the screen changed (the default `settle_after`), not hand over
+/// a frame taken once it held still.
+const SETTLE_AFTER_CHANGE: Duration = Duration::from_millis(120);
 
 /// A command settle may have to report as unchanged.
 struct LastMutation {
@@ -324,6 +333,7 @@ impl<'a> Agent<'a> {
             born: Instant::now(),
             recording: None,
             last_mutation: None,
+            settled: None,
         }
     }
 
@@ -354,6 +364,7 @@ impl<'a> Agent<'a> {
         let target = self.computer.front_app().unwrap_or_default();
         self.recording = Some(Recording::new(task, &target));
         self.last_mutation = None;
+        self.settled = None;
         let mut r = self.run_inner(task);
         let released = self.computer.release_all();
         if !released.is_empty() {
@@ -543,13 +554,19 @@ impl<'a> Agent<'a> {
             if self.signals.interrupted.swap(false, Ordering::SeqCst) {
                 self.computer.release_all();
                 feedback.push("The user interrupted; re-check the screen before acting.".into());
+                self.settled = None;
                 std::thread::sleep(Duration::from_millis(1500));
             }
             turn_no += 1;
-            let frame = match self
-                .computer
-                .frame(self.cfg.max_edge, self.cfg.jpeg_quality)
-            {
+            // The frame settle took after the last turn's inputs, when the
+            // computer gave one: the same screen, without another capture.
+            let captured = match self.settled.take() {
+                Some(f) => Ok(f),
+                None => self
+                    .computer
+                    .frame(self.cfg.max_edge, self.cfg.jpeg_quality),
+            };
+            let frame = match captured {
                 Ok(f) => f,
                 Err(e) => {
                     result.status = "error".into();
@@ -754,7 +771,7 @@ impl<'a> Agent<'a> {
                     && !self.dry()
                     && self.decider.as_ref().is_some_and(|d| d.name() != "local");
                 let acted = self.last_mutation.is_some();
-                if (verify || acted) && self.settle(&mut feedback) {
+                if (verify || acted) && self.settle(&frame, &mut feedback) {
                     self.ui
                         .print("done refused: the last action changed nothing on screen");
                     self.log.log(
@@ -794,7 +811,7 @@ impl<'a> Agent<'a> {
                 break;
             }
             if turn.mutated && !self.dry() {
-                self.settle(&mut feedback);
+                self.settle(&frame, &mut feedback);
             }
         }
         result.turns = turn_no;
@@ -806,10 +823,13 @@ impl<'a> Agent<'a> {
 
     fn verify(&mut self, task: &str, summary: &str) -> Option<f64> {
         let d = self.decider.clone()?;
-        let frame = self
-            .computer
-            .frame(self.cfg.max_edge, self.cfg.jpeg_quality)
-            .ok()?;
+        let frame = match &self.settled {
+            Some(f) => f.clone(),
+            None => self
+                .computer
+                .frame(self.cfg.max_edge, self.cfg.jpeg_quality)
+                .ok()?,
+        };
         let text = format!("Task: {task}\nExpected effect: {summary}");
         match decide_with_timeout(
             &d,
@@ -826,13 +846,28 @@ impl<'a> Agent<'a> {
     /// Let the screen react before the next screenshot. True when a click,
     /// double, element press, or Return changed nothing visible. Dry run
     /// never reports that: the screen is not supposed to change.
-    fn settle(&mut self, feedback: &mut Vec<String>) -> bool {
+    ///
+    /// `before` is the frame this turn's inputs were planned on. When the
+    /// computer hands back the frame it took once the screen held still, the
+    /// next turn (and the done check) plans on it: no second screenshot and
+    /// no fixed pause. A screen that never changed gets no extra pause either.
+    fn settle(&mut self, before: &Frame, feedback: &mut Vec<String>) -> bool {
         if self.dry() {
             self.last_mutation = None;
             return false;
         }
-        let changed = self.computer.wait_change(Duration::from_millis(1500));
-        std::thread::sleep(Duration::from_millis(120));
+        let s = self.computer.settle_after(
+            before,
+            SETTLE_TIMEOUT,
+            self.cfg.max_edge,
+            self.cfg.jpeg_quality,
+        );
+        let changed = s.changed;
+        match s.frame {
+            Some(f) => self.settled = Some(f),
+            None if changed => std::thread::sleep(SETTLE_AFTER_CHANGE),
+            None => {}
+        }
         let Some(last) = self.last_mutation.take() else {
             return false;
         };
@@ -1603,5 +1638,109 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains("sk-abc"), "{e}");
+    }
+
+    /// A computer whose settle hands back the frame it took after the change.
+    #[derive(Default)]
+    struct Settling {
+        inner: FakeComputer,
+        frames: u32,
+        settles: Vec<u64>,
+        changes: bool,
+    }
+    impl Computer for Settling {
+        fn frame(&mut self, e: usize, q: u8) -> Result<Frame, String> {
+            self.frames += 1;
+            self.inner.frame(e, q)
+        }
+        fn cursor(&self) -> Option<(i32, i32)> {
+            self.inner.cursor()
+        }
+        fn execute(
+            &mut self,
+            c: &Command,
+            f: &Frame,
+            t: Option<&ElementTable>,
+        ) -> Result<(), String> {
+            self.inner.execute(c, f, t)
+        }
+        fn inspect(&mut self, f: &Frame, x: i64, y: i64, w: i64, h: i64) -> Result<Frame, String> {
+            self.inner.inspect(f, x, y, w, h)
+        }
+        fn release_all(&mut self) -> Vec<String> {
+            self.inner.release_all()
+        }
+        fn wait_change(&mut self, _: Duration) -> bool {
+            panic!("settle_after is implemented: wait_change must not run")
+        }
+        fn settle_after(
+            &mut self,
+            before: &Frame,
+            _: Duration,
+            e: usize,
+            q: u8,
+        ) -> crate::computer::Settled {
+            self.settles.push(before.seq);
+            let mut f = self.inner.frame(e, q).unwrap();
+            f.seq += 1000; // marks a settled frame
+            crate::computer::Settled {
+                changed: self.changes,
+                frame: Some(f),
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_turn_plans_on_the_frame_settle_took() {
+        let mut c = Settling {
+            changes: true,
+            ..Default::default()
+        };
+        let fake = Arc::new(Fake::scripted(&[
+            "click 100 100\n",
+            "type \"hi\"\n",
+            "done \"ok\"\n",
+        ]));
+        let mut a = Agent::new(
+            cfg(Mode::Drive),
+            fake.clone(),
+            None,
+            &mut c,
+            Arc::new(Recorder::default()),
+            Signals::default(),
+        );
+        let r = a.run("say hi");
+        drop(a);
+        assert_eq!(r.status, "done", "{r:?}");
+        assert_eq!(r.turns, 3);
+        // One screenshot for the first turn; the next two reuse settle's.
+        assert_eq!(c.frames, 1);
+        // Each settle compares with the frame its turn was planned on: the
+        // first turn's capture, then the settled frame the second turn used.
+        assert_eq!(c.settles, vec![1, 1002]);
+        let second = &fake.calls()[1][1].content;
+        assert!(!second.contains("No visible screen change"), "{second}");
+    }
+
+    #[test]
+    fn an_unchanged_screen_after_a_click_is_reported() {
+        let mut c = Settling::default();
+        let fake = Arc::new(Fake::scripted(&["click 100 100\n", "done \"ok\"\n"]));
+        let mut a = Agent::new(
+            cfg(Mode::Drive),
+            fake.clone(),
+            None,
+            &mut c,
+            Arc::new(Recorder::default()),
+            Signals::default(),
+        );
+        let r = a.run("press the OK button");
+        drop(a);
+        assert_eq!(r.status, "done");
+        let second = &fake.calls()[1][1].content;
+        assert!(
+            second.contains("No visible screen change after click 100 100"),
+            "{second}"
+        );
     }
 }

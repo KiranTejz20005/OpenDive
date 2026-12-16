@@ -89,6 +89,28 @@ fn unicode(unit: u16, up: bool) -> INPUT {
     }
 }
 
+/// Characters per SendInput call when typing (the stop check runs per batch).
+const TYPE_BATCH: usize = 8;
+
+/// The key events that type one character: Enter and Tab as keys, anything
+/// else as Unicode units (a surrogate pair is two).
+fn push_char(ev: &mut Vec<INPUT>, ch: char) {
+    match ch {
+        '\n' => ev.extend([key(0x0D, false, false), key(0x0D, true, false)]),
+        '\t' => ev.extend([key(0x09, false, false), key(0x09, true, false)]),
+        c => {
+            let mut buf = [0u16; 2];
+            let units = c.encode_utf16(&mut buf);
+            for &u in units.iter() {
+                ev.push(unicode(u, false));
+            }
+            for &u in units.iter() {
+                ev.push(unicode(u, true));
+            }
+        }
+    }
+}
+
 fn buttons(b: Button) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
     match b {
         Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -190,30 +212,26 @@ impl Input {
         Ok(())
     }
 
+    /// Type text, eight characters per SendInput call: one call is one
+    /// uninterrupted run in the input queue, so the batch can't interleave with
+    /// the person's keys, and the pause and stop check come once per batch
+    /// instead of after every character (a 100-character text took ~0.5 s).
     pub fn type_text(&self, text: &str) -> Result<(), String> {
         self.guard()?;
-        for (i, ch) in text.chars().enumerate() {
-            if i % 8 == 0 && super::hook::should_halt() {
+        let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
+        let mut ev: Vec<INPUT> = Vec::with_capacity(TYPE_BATCH * 4);
+        for (i, batch) in chars.chunks(TYPE_BATCH).enumerate() {
+            if super::hook::should_halt() {
                 return Err("stopped while typing".into());
             }
-            match ch {
-                '\n' => send(&[key(0x0D, false, false), key(0x0D, true, false)])?,
-                '\r' => {}
-                '\t' => send(&[key(0x09, false, false), key(0x09, true, false)])?,
-                c => {
-                    let mut buf = [0u16; 2];
-                    let units = c.encode_utf16(&mut buf);
-                    let mut ev = Vec::with_capacity(4);
-                    for &u in units.iter() {
-                        ev.push(unicode(u, false));
-                    }
-                    for &u in units.iter() {
-                        ev.push(unicode(u, true));
-                    }
-                    send(&ev)?;
-                }
+            if i > 0 {
+                sleep(Duration::from_millis(4));
             }
-            sleep(Duration::from_millis(4));
+            ev.clear();
+            for &ch in batch {
+                push_char(&mut ev, ch);
+            }
+            send(&ev)?;
         }
         Ok(())
     }

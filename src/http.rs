@@ -183,6 +183,48 @@ pub fn get(url: &str, headers: &[(&str, String)]) -> Result<String, String> {
     resp.into_string().map_err(|e| e.to_string())
 }
 
+/// Read the rest of a response whose events are all in, on a helper thread.
+/// ureq puts a connection back in its pool only once the body was read to
+/// the end; a stream left with its last bytes (the closing `[DONE]` or the
+/// final empty chunk) unread is dropped, and the next request pays a new TCP
+/// and TLS handshake. At most 1 MiB is read; past that the connection is
+/// dropped as before.
+pub fn finish_in_background(mut reader: Box<dyn BufRead + Send>) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut total = 0usize;
+        while let Ok(n) = reader.read(&mut buf) {
+            total += n;
+            if n == 0 || total > 1 << 20 {
+                break;
+            }
+        }
+    });
+}
+
+/// A cheap GET that opens the connection a later request will reuse (DNS,
+/// TCP, TLS, the proxy's CONNECT). The body is read to the end so the
+/// connection goes back to the pool. The status says nothing useful here: a
+/// 401 or 404 still leaves a warm connection. Errors carry no key.
+pub fn warm(url: &str, headers: &[(&str, String)], timeout: Duration) -> Result<u16, String> {
+    let mut r = request("GET", url, headers).timeout(timeout);
+    r = r.set("Accept", "application/json");
+    match r.call() {
+        Ok(resp) => {
+            let code = resp.status();
+            let mut sink = Vec::new();
+            let _ = resp.into_reader().take(4 << 20).read_to_end(&mut sink);
+            Ok(code)
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let mut sink = Vec::new();
+            let _ = resp.into_reader().take(1 << 20).read_to_end(&mut sink);
+            Ok(code)
+        }
+        Err(e) => Err(error(url, e)),
+    }
+}
+
 /// Read Server-Sent Events: calls `on_data` with each event's data. Return
 /// `Ok(false)` from it to stop reading.
 pub fn sse(
@@ -257,6 +299,117 @@ mod tests {
         );
         assert_eq!(split_status("HTTP 404: nope"), Some((404, "nope")));
         assert_eq!(split_status("network error: refused"), None);
+    }
+
+    /// A keep-alive server on this computer that streams chunked SSE and
+    /// counts the connections it accepts.
+    fn sse_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c = conns.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(s) = s else { break };
+                c.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut w = s;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut len = 0usize;
+                        loop {
+                            let mut h = String::new();
+                            r.read_line(&mut h).unwrap();
+                            let h = h.trim_end();
+                            if h.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut b = vec![0u8; len];
+                        r.read_exact(&mut b).unwrap();
+                        let mut out = String::from(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                        );
+                        for ev in ["data: {\"a\":1}\n\n", "data: [DONE]\n\n"] {
+                            out.push_str(&format!("{:x}\r\n{ev}\r\n", ev.len()));
+                        }
+                        out.push_str("0\r\n\r\n");
+                        if w.write_all(out.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), conns)
+    }
+
+    fn stream_once(url: &str, finish: bool) {
+        let mut r = post_json_stream(url, &[], &serde_json::json!({})).unwrap();
+        sse(&mut *r, &mut |d| Ok(d != "[DONE]")).unwrap();
+        if finish {
+            finish_in_background(r);
+        }
+    }
+
+    #[test]
+    fn a_finished_stream_leaves_its_connection_for_the_next_request() {
+        use std::sync::atomic::Ordering;
+        let (base, conns) = sse_server();
+        let url = format!("{base}/v1/chat/completions");
+        stream_once(&url, true);
+        std::thread::sleep(Duration::from_millis(100));
+        stream_once(&url, true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "the second request reconnected"
+        );
+        // Without reading the end, each stream costs a new connection.
+        let (base, conns) = sse_server();
+        let url = format!("{base}/v1/chat/completions");
+        stream_once(&url, false);
+        stream_once(&url, false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn warm_opens_a_connection_the_next_request_reuses() {
+        use std::sync::atomic::Ordering;
+        let (base, conns) = sse_server();
+        // The stand-in answers any path with a stream; warm reads it all.
+        assert_eq!(
+            warm(&format!("{base}/v1/models"), &[], Duration::from_secs(3)),
+            Ok(200)
+        );
+        stream_once(&format!("{base}/v1/chat/completions"), true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+        // Nothing listening: an error, quickly, no panic.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        assert!(
+            warm(
+                &format!("http://127.0.0.1:{port}/v1/models"),
+                &[],
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
     }
 
     #[test]

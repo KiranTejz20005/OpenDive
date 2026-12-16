@@ -3,9 +3,9 @@
 //! thread; one controller thread owns the state; each task runs on its own
 //! worker thread so Esc twice can always stop it.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::audio::Mic;
@@ -20,7 +20,7 @@ use crate::brain::{Agent, RunResult, Signals, Ui};
 use crate::config::{Config, Mode, data_dir};
 use crate::decide::get_decider;
 use crate::live::run_live;
-use crate::providers::get_provider;
+use crate::providers::{get_provider, warm};
 use crate::theme;
 
 enum Event {
@@ -130,6 +130,31 @@ struct App {
     mic: Option<Mic>,
     mic_rx: Option<Receiver<Vec<i16>>>,
     live: Option<(Mic, Signals)>,
+    /// One computer for every task: its UI Automation worker, COM set-up and
+    /// loaded proxies carry over, so a request doesn't start them again.
+    computer: Shared,
+}
+
+type Shared = Arc<Mutex<Option<WinComputer>>>;
+
+/// Run `f` with the shared computer, set up for this task, and give its
+/// screenshot memory back afterwards.
+fn with_computer<R>(shared: &Shared, cfg: &Config, f: impl FnOnce(&mut WinComputer) -> R) -> R {
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let c = match guard.as_mut() {
+        Some(c) => {
+            c.begin(cfg.private_mode, cfg.elements, cfg.change_threshold);
+            c
+        }
+        None => guard.insert(WinComputer::new(
+            cfg.private_mode,
+            cfg.elements,
+            cfg.change_threshold,
+        )),
+    };
+    let r = f(c);
+    c.idle();
+    r
 }
 
 impl App {
@@ -177,6 +202,7 @@ impl App {
         let ui: Arc<dyn Ui> = self.ui.clone();
         let signals = self.signals.clone();
         let events = self.events.clone();
+        let shared = self.computer.clone();
         std::thread::spawn(move || {
             let result = match get_provider(&cfg.provider, &cfg) {
                 Err(e) => RunResult {
@@ -188,13 +214,13 @@ impl App {
                 },
                 Ok(p) => {
                     let decider = get_decider(&cfg.decider, &cfg).ok();
-                    let mut computer =
-                        WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
-                    AGENT_ACTIVE.store(true, Ordering::SeqCst);
-                    let r = Agent::new(cfg, Arc::from(p), decider, &mut computer, ui, signals)
-                        .run(&text);
-                    AGENT_ACTIVE.store(false, Ordering::SeqCst);
-                    r
+                    with_computer(&shared, &cfg.clone(), |computer| {
+                        AGENT_ACTIVE.store(true, Ordering::SeqCst);
+                        let r = Agent::new(cfg, Arc::from(p), decider, computer, ui, signals)
+                            .run(&text);
+                        AGENT_ACTIVE.store(false, Ordering::SeqCst);
+                        r
+                    })
                 }
             };
             let _ = events.send(Event::Done(result));
@@ -210,6 +236,8 @@ impl App {
             self.signals.request_stop();
         }
         self.ui.voice.hush();
+        // Open the model and speech-to-text connections while the person talks.
+        warm(&self.cfg);
         match Mic::start() {
             Ok((m, rx)) => {
                 self.mic = Some(m);
@@ -281,10 +309,11 @@ impl App {
         let decider = get_decider(&cfg.decider, &cfg).ok();
         let quit = sig.clone();
         let events = self.events.clone();
+        let shared = self.computer.clone();
         std::thread::spawn(move || {
-            let mut computer =
-                WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
-            run_live(cfg, rx, stt, provider, decider, &mut computer, ui, quit);
+            with_computer(&shared, &cfg.clone(), |computer| {
+                run_live(cfg, rx, stt, provider, decider, computer, ui, quit);
+            });
             let _ = events.send(Event::LiveEnded);
         });
         ui::overlay_listening(true);
@@ -327,6 +356,7 @@ impl App {
     /// service that has a key, so a new key works at once.
     fn key_saved(&mut self, vendor: &str) {
         let notes = self.cfg.auto_pick();
+        warm(&self.cfg);
         if notes.is_empty() {
             self.ui.print(&format!("Saved the {vendor} key."));
         } else {
@@ -400,8 +430,23 @@ pub fn run(mut cfg: Config) -> i32 {
         mic: None,
         mic_rx: None,
         live: None,
+        computer: Arc::new(Mutex::new(None)),
     };
     app.menu();
+    // Connections and UI Automation get ready while the person reads the notch.
+    warm(&app.cfg);
+    {
+        let shared = app.computer.clone();
+        let cfg = app.cfg.clone();
+        std::thread::spawn(move || {
+            let c = WinComputer::new(cfg.private_mode, cfg.elements, cfg.change_threshold);
+            c.warm();
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(c);
+            }
+        });
+    }
     std::thread::spawn(move || {
         ui::set_notch_provider(&app.cfg.provider);
         std::thread::sleep(Duration::from_millis(300));
@@ -461,6 +506,7 @@ pub fn run(mut cfg: Config) -> i32 {
                 Event::Tray(TrayCmd::SetProvider(spec)) => {
                     app.cfg.provider = spec;
                     app.save();
+                    warm(&app.cfg);
                 }
                 Event::Tray(TrayCmd::Mode(m)) => {
                     if m == Mode::Drive
@@ -496,6 +542,7 @@ pub fn run(mut cfg: Config) -> i32 {
                 Event::ConfigSaved => {
                     let old_mode = app.cfg.mode;
                     app.cfg = Config::load();
+                    warm(&app.cfg);
                     app.ui.speak.store(app.cfg.speak, Ordering::SeqCst);
                     ui::set_notch_provider(&app.cfg.provider);
                     app.menu();

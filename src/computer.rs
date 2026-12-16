@@ -46,10 +46,42 @@ pub trait Computer: Send {
         std::thread::sleep(timeout.min(Duration::from_millis(200)));
         false
     }
+    /// Let the screen react to the inputs sent since `before` (the frame
+    /// those inputs were planned on). Wait up to `timeout` for the screen to
+    /// differ from `before`, then until it holds still briefly, and return
+    /// the frame captured then (scaled like [`Computer::frame`]): the next
+    /// turn plans on it instead of taking another screenshot. A change that
+    /// landed before this call still counts, because the comparison is with
+    /// `before`, not with a screenshot taken now.
+    ///
+    /// The default only calls [`Computer::wait_change`] and returns no frame;
+    /// the brain then takes a fresh screenshot itself.
+    fn settle_after(
+        &mut self,
+        _before: &Frame,
+        timeout: Duration,
+        _max_edge: usize,
+        _quality: u8,
+    ) -> Settled {
+        Settled {
+            changed: self.wait_change(timeout),
+            frame: None,
+        }
+    }
     /// The front app's name, when known.
     fn front_app(&self) -> Option<String> {
         None
     }
+}
+
+/// What [`Computer::settle_after`] saw.
+#[derive(Debug, Clone, Default)]
+pub struct Settled {
+    /// The screen differs from the frame the inputs were planned on.
+    pub changed: bool,
+    /// The screen as it stood once it held still, ready for the next turn.
+    /// None: take a fresh screenshot.
+    pub frame: Option<Frame>,
 }
 
 /// Turn a captured screen image into the frame the model sees.

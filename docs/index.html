@@ -34,6 +34,8 @@
       <symbol id="i-repeat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5M20 4v4.5h-4.5"/><path d="M4 20v-4.5h4.5"/><path d="M20 12a8 8 0 0 1-13.7 5.6L4 15.5"/></symbol>
       <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></symbol>
       <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.4 6.8 19.2l1-5.8-4.2-4.1 5.8-.8z"/></symbol>
+      <symbol id="i-github" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.48 0-.24-.01-.87-.01-1.7-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.7 0 0 .84-.27 2.75 1.05A9.3 9.3 0 0 1 12 6.8c.85 0 1.71.12 2.51.35 1.91-1.32 2.75-1.05 2.75-1.05.55 1.4.2 2.44.1 2.7.64.72 1.03 1.63 1.03 2.75 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.47-.01 2.81 0 .26.18.59.69.48A10.03 10.03 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"/></symbol>
     </defs>
   </svg>
 
@@ -48,6 +50,11 @@
         <button class="icon-button" type="button" id="theme" aria-label="Switch light and dark">
           <svg class="moon"><use href="#i-moon"/></svg><svg class="sun"><use href="#i-sun"/></svg>
         </button>
+        <a class="star-btn small" href="https://github.com/KiranTejz20005/OpenDive" target="_blank" rel="noopener noreferrer" aria-label="Star OpenDive on GitHub">
+          <svg aria-hidden="true"><use href="#i-star"/></svg>
+          <span>Star</span>
+          <span class="star-count" data-star-count>…</span>
+        </a>
         <a href="#start" class="pill solid small">Get started</a>
       </nav>
     </div>
@@ -61,7 +68,12 @@
         <p class="lead">A voice and screen agent for Windows. Hold <kbd>Ctrl</kbd> <kbd>Space</kbd>, say what you want and let go. It looks at your screen, then clicks and types for you.</p>
         <div class="cta">
           <a class="pill solid" href="https://github.com/KiranTejz20005/OpenDive/releases/latest/download/opendive.exe">Download for Windows <svg><use href="#i-arrow"/></svg></a>
-          <a class="pill outline" href="https://github.com/KiranTejz20005/OpenDive">View the code</a>
+          <a class="star-btn" href="https://github.com/KiranTejz20005/OpenDive" target="_blank" rel="noopener noreferrer" aria-label="Star OpenDive on GitHub">
+            <svg aria-hidden="true"><use href="#i-star"/></svg>
+            <span>Star on GitHub</span>
+            <span class="star-count" data-star-count>…</span>
+          </a>
+          <a class="pill outline" href="https://github.com/KiranTejz20005/OpenDive" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true"><use href="#i-github"/></svg> View the code</a>
         </div>
       </div>
 
@@ -242,7 +254,17 @@ opendive mcp</code></pre>
   <footer class="foot">
     <div class="wrap">
       <span>OpenDive is open source under the MIT license.</span>
-      <span class="mono">Set in Geist · <a href="https://github.com/KiranTejz20005/OpenDive">Source</a> · <a href="https://github.com/KiranTejz20005/OpenDive/blob/main/LICENSE">MIT</a></span>
+      <span class="mono foot-links">
+        <a class="star-btn tiny" href="https://github.com/KiranTejz20005/OpenDive" target="_blank" rel="noopener noreferrer" aria-label="Star OpenDive on GitHub">
+          <svg aria-hidden="true"><use href="#i-star"/></svg>
+          <span>Star</span>
+          <span class="star-count" data-star-count>…</span>
+        </a>
+        <span aria-hidden="true">·</span>
+        <a href="https://github.com/KiranTejz20005/OpenDive">Source</a>
+        <span aria-hidden="true">·</span>
+        <a href="https://github.com/KiranTejz20005/OpenDive/blob/main/LICENSE">MIT</a>
+      </span>
     </div>
   </footer>
 
@@ -253,6 +275,47 @@ opendive mcp</code></pre>
       root.setAttribute("data-theme", next);
       try { localStorage.setItem("opendive-theme", next); } catch (e) {}
     });
+
+    (function () {
+      var REPO = "KiranTejz20005/OpenDive";
+      var nodes = document.querySelectorAll("[data-star-count]");
+      if (!nodes.length) return;
+
+      function formatCount(n) {
+        if (n >= 1000) {
+          var k = n / 1000;
+          return (k >= 10 || n % 1000 === 0 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, "")) + "k";
+        }
+        return String(n);
+      }
+
+      function setCounts(value) {
+        for (var i = 0; i < nodes.length; i++) nodes[i].textContent = value;
+      }
+
+      try {
+        var cached = sessionStorage.getItem("opendive-stars");
+        if (cached != null) setCounts(formatCount(Number(cached)));
+      } catch (e) {}
+
+      fetch("https://api.github.com/repos/" + REPO, {
+        headers: { Accept: "application/vnd.github+json" }
+      })
+        .then(function (res) {
+          if (!res.ok) throw new Error("stars fetch failed");
+          return res.json();
+        })
+        .then(function (data) {
+          var count = Number(data.stargazers_count) || 0;
+          setCounts(formatCount(count));
+          try { sessionStorage.setItem("opendive-stars", String(count)); } catch (e) {}
+        })
+        .catch(function () {
+          for (var i = 0; i < nodes.length; i++) {
+            if (nodes[i].textContent === "…") nodes[i].textContent = "★";
+          }
+        });
+    })();
   </script>
 </body>
 </html>

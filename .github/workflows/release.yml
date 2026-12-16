@@ -5,10 +5,35 @@ on:
 permissions:
   contents: write
 jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - run: cargo test
+      - run: cargo build --release
+      - name: End-to-end on a virtual X screen
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" bash tests/e2e-linux.sh target/release/opendive
+      - name: Package
+        run: |
+          v="${{ github.ref_name }}"
+          d="opendive-$v-linux-x64"
+          mkdir -p "$d" dist
+          cp target/release/opendive README.md LICENSE "$d/"
+          tar -czf "dist/$d.tar.gz" "$d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-package
+          path: dist/*.tar.gz
   release:
+    needs: linux
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-package
+          path: dist
       - run: cargo test
       - run: cargo build --release
       - name: End-to-end on the Windows desktop

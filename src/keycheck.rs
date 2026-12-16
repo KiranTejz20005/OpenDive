@@ -23,8 +23,39 @@ pub const KEY_VENDORS: &[(&str, &str, &str)] = &[
     ("openrouter", "OpenRouter", "google/gemini-3.1-flash-lite"),
     ("groq", "Groq", "llama-3.1-8b-instant"),
     ("cartesia", "Cartesia", ""),
-    ("nvidia", "NVIDIA", "meta/llama-3.1-8b-instruct"),
+    ("nvidia", "NVIDIA", "google/gemma-3-4b-it"),
 ];
+
+/// Local and custom OpenAI-compatible endpoints managed in Settings:
+/// (id, label, default base URL).
+pub const LOCAL_VENDORS: &[(&str, &str, &str)] = &[
+    ("ollama", "Ollama (Local)", "http://localhost:11434/v1"),
+    ("lmstudio", "LM Studio (Local)", "http://localhost:1234/v1"),
+    ("vllm", "vLLM (Local)", "http://localhost:8000/v1"),
+    (
+        "openai-compatible",
+        "OpenAI-Compatible (Custom)",
+        "http://localhost:8000/v1",
+    ),
+];
+
+/// Input placeholder shown in the Settings UI for each API vendor.
+pub fn placeholder_for(vendor: &str) -> &'static str {
+    match vendor {
+        "openai" => "sk-...  Paste OpenAI API key",
+        "anthropic" => "sk-ant-...  Paste Anthropic API key",
+        "gemini" => "AIza...  Paste Google Gemini API key",
+        "openrouter" => "sk-or-...  Paste OpenRouter API key",
+        "groq" => "gsk_...  Paste Groq API key",
+        "cartesia" => "sk_car_...  Paste Cartesia API key",
+        "nvidia" => "nvapi-...  Paste NVIDIA API key",
+        "ollama" => "http://localhost:11434/v1",
+        "lmstudio" => "http://localhost:1234/v1",
+        "vllm" => "http://localhost:8000/v1",
+        "openai-compatible" => "https://your-endpoint/v1",
+        _ => "Paste API key",
+    }
+}
 
 /// Anthropic's API version header, as `providers.rs` sends it.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -33,7 +64,7 @@ pub const CARTESIA_VERSION: &str = "2026-03-01";
 /// Each check gives up after this long.
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 
-/// The outcome of one key check.
+/// The outcome of one key or endpoint check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyStatus {
     /// The vendor accepted the key (and knows the model, where one was checked).
@@ -42,7 +73,11 @@ pub enum KeyStatus {
     InvalidKey,
     /// The key is fine but the vendor doesn't know the model.
     BadModel,
-    /// No answer from the vendor; the text says why ("timed out").
+    /// HTTP 429: rate limit reached or quota exhausted.
+    RateLimited,
+    /// HTTP 402: account out of credit.
+    OutOfCredit,
+    /// No answer from the vendor; the text says why ("timed out", "connection refused").
     Network(String),
     /// There is no key to test.
     NoKey,
@@ -55,18 +90,37 @@ impl KeyStatus {
         matches!(self, KeyStatus::Working)
     }
 
-    /// One line for the user, e.g. "Anthropic rejected this key".
+    /// Short status badge for the Settings UI ("Online", "Offline", "Rate limit reached", ...).
+    pub fn badge(&self) -> &'static str {
+        match self {
+            KeyStatus::Working => "Online",
+            KeyStatus::InvalidKey => "Invalid key",
+            KeyStatus::BadModel => "Bad model",
+            KeyStatus::RateLimited => "Rate limit reached",
+            KeyStatus::OutOfCredit => "Out of credit",
+            KeyStatus::Network(why) if why.contains("timed out") => "No response",
+            KeyStatus::Network(_) => "Offline",
+            KeyStatus::NoKey => "Not set",
+            KeyStatus::Other(_) => "Error",
+        }
+    }
+
+    /// One line for the user, e.g. "Online", "Offline — timed out", "Rate limit reached (429)".
     pub fn message(&self, vendor_label: &str, model: &str) -> String {
         match self {
-            KeyStatus::Working => "Working".into(),
-            KeyStatus::InvalidKey => format!("{vendor_label} rejected this key"),
+            KeyStatus::Working => "Online".into(),
+            KeyStatus::InvalidKey => format!("Invalid key — {vendor_label} rejected it"),
             KeyStatus::BadModel if model.is_empty() => {
                 format!("{vendor_label} doesn't know that model")
             }
-            KeyStatus::BadModel => format!("{vendor_label} doesn't know the model '{model}'"),
-            KeyStatus::Network(why) if why.is_empty() => format!("Couldn't reach {vendor_label}"),
-            KeyStatus::Network(why) => format!("Couldn't reach {vendor_label}: {why}"),
-            KeyStatus::NoKey => "No key saved".into(),
+            KeyStatus::BadModel => format!("{vendor_label} doesn't know '{model}'"),
+            KeyStatus::RateLimited => "Rate limit reached (429)".into(),
+            KeyStatus::OutOfCredit => "Out of credit (402)".into(),
+            KeyStatus::Network(why) if why.is_empty() => {
+                format!("Offline — {vendor_label} did not respond")
+            }
+            KeyStatus::Network(why) => format!("Offline — {why}"),
+            KeyStatus::NoKey => "Not set".into(),
             KeyStatus::Other(s) => format!("{vendor_label}: {s}"),
         }
     }
@@ -272,26 +326,26 @@ pub fn probes(vendor: &str, key: &str, model: &str, base: &str) -> Result<Vec<Pr
     })
 }
 
-/// A short, plain reason for a transport error ("timed out").
+/// A short, plain reason for a transport error ("timed out", "connection refused").
 pub fn network_reason(err: &str) -> String {
     let l = err.to_lowercase();
     if l.contains("timed out") || l.contains("timeout") {
-        "timed out".into()
+        "no response (timed out)".into()
     } else if l.contains("dns")
         || l.contains("resolve")
         || l.contains("lookup")
         || l.contains("no such host")
         || l.contains("name or service not known")
     {
-        "couldn't look up the address (offline?)".into()
+        "offline (DNS unreachable)".into()
     } else if l.contains("refused") {
         "connection refused".into()
     } else if l.contains("tls") || l.contains("certificate") || l.contains("handshake") {
-        "secure connection failed".into()
+        "TLS handshake failed".into()
     } else if l.contains("proxy") {
-        "the proxy refused the connection".into()
+        "proxy refused connection".into()
     } else if l.contains("reset") || l.contains("broken pipe") || l.contains("eof") {
-        "the connection was cut".into()
+        "no response (connection closed)".into()
     } else {
         let t: String = redact(err.trim()).chars().take(120).collect();
         t
@@ -340,17 +394,23 @@ pub fn classify(status: Option<u16>, body: &str) -> KeyStatus {
             || lower.contains("unknown model")
             || lower.contains("model_not_found")
             || lower.contains("not a valid model")
-            || lower.contains("decommissioned"));
+            || lower.contains("decommissioned")
+            || lower.contains("end of life")
+            || lower.contains("end-of-life")
+            || lower.contains("has reached")
+            || lower.contains("retired")
+            || lower.contains("deprecated")
+            || lower.contains("no longer available"));
     match code {
         200..=299 => KeyStatus::Working,
         401 | 403 => KeyStatus::InvalidKey,
-        404 => KeyStatus::BadModel,
+        404 | 410 => KeyStatus::BadModel,
         400 if bad_key => KeyStatus::InvalidKey,
         400 | 422 if bad_model => KeyStatus::BadModel,
-        402 => KeyStatus::Other("the key works but the account is out of credit (402)".into()),
-        429 => KeyStatus::Other("the key works but is rate limited or out of quota (429)".into()),
+        402 => KeyStatus::OutOfCredit,
+        429 => KeyStatus::RateLimited,
         300..=399 => KeyStatus::Other(format!("unexpected redirect ({code}); check the base URL")),
-        500..=599 => KeyStatus::Other(format!("server error ({code}); try again later")),
+        500..=599 => KeyStatus::Other(format!("no valid response (server error {code})")),
         _ => {
             let m = body_message(body);
             if m.is_empty() {
@@ -430,18 +490,8 @@ fn run(p: &Probe) -> (Option<u16>, String) {
     }
 }
 
-/// Check `key` for `vendor` with the smallest real request (see [`probes`]).
-/// Blocking, up to about 8 seconds per request; call it off the UI thread.
-pub fn test_key(vendor: &str, key: &str, model: &str, cfg: &Config) -> KeyStatus {
-    let key = key.trim();
-    if key.is_empty() {
-        return KeyStatus::NoKey;
-    }
-    let base = match base_for(vendor, cfg) {
-        Ok(b) => b,
-        Err(e) => return KeyStatus::Other(scrub(&e, key)),
-    };
-    let list = match probes(vendor, key, model, &base) {
+fn run_probes(vendor: &str, key: &str, model: &str, base: &str) -> KeyStatus {
+    let list = match probes(vendor, key, model, base) {
         Ok(l) => l,
         Err(e) => return KeyStatus::Other(e),
     };
@@ -453,6 +503,123 @@ pub fn test_key(vendor: &str, key: &str, model: &str, cfg: &Config) -> KeyStatus
         }
     }
     KeyStatus::Working
+}
+
+/// Extract usable chat model IDs from an OpenAI-style `/models` JSON payload,
+/// preferring small/fast chat models first.
+pub fn pick_available_nvidia_models(body: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("data").and_then(|d| d.as_array()) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = arr
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|x| x.as_str()).map(String::from))
+        .filter(|id| {
+            let l = id.to_lowercase();
+            !(l.contains("embed")
+                || l.contains("nvclip")
+                || l.contains("rerank")
+                || l.contains("retriever")
+                || l.contains("pii")
+                || l.contains("guard")
+                || l.contains("detector")
+                || l.contains("translate")
+                || l.contains("calibration"))
+        })
+        .collect();
+
+    const PREFERRED: &[&str] = &[
+        "google/gemma-3-4b-it",
+        "nvidia/nemotron-3.5-bolt-e4b",
+        "google/gemma-3-12b-it",
+        "nvidia/nemotron-3.5-decision-8b",
+        "qwen/qwen4-35b-a3b",
+    ];
+    let mut out = Vec::with_capacity(ids.len());
+    for &p in PREFERRED {
+        if let Some(pos) = ids.iter().position(|x| x == p) {
+            out.push(ids.remove(pos));
+        }
+    }
+    out.extend(ids);
+    out
+}
+
+fn discover_nvidia_models(base: &str, key: &str) -> Vec<String> {
+    let base = base.trim_end_matches('/');
+    let p = Probe::get(format!("{base}/models"), vec![bearer(key)]);
+    let (status, body) = run(&p);
+    if matches!(status, Some(200..=299)) {
+        pick_available_nvidia_models(&body)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Check `key` for `vendor` with the smallest real request (see [`probes`]).
+/// If the default/configured model is missing or retired, automatically falls
+/// back to an available model from the vendor's `/models` endpoint.
+/// Blocking, up to about 8 seconds per request; call it off the UI thread.
+pub fn test_key(vendor: &str, key: &str, model: &str, cfg: &Config) -> KeyStatus {
+    let key = key.trim();
+    if key.is_empty() {
+        return KeyStatus::NoKey;
+    }
+    let base = match base_for(vendor, cfg) {
+        Ok(b) => b,
+        Err(e) => return KeyStatus::Other(scrub(&e, key)),
+    };
+    let verdict = run_probes(vendor, key, model, &base);
+    if verdict != KeyStatus::BadModel {
+        return verdict;
+    }
+
+    if vendor == "nvidia" {
+        let tried = model.trim();
+        let candidates = discover_nvidia_models(&base, key);
+        for cand in candidates.into_iter().filter(|c| c != tried).take(4) {
+            let v = run_probes(vendor, key, &cand, &base);
+            if v != KeyStatus::BadModel {
+                return v;
+            }
+        }
+        return verdict;
+    }
+
+    if !model.trim().is_empty()
+        && matches!(
+            vendor,
+            "openai" | "anthropic" | "gemini" | "groq" | "openrouter" | "openai-compatible"
+        )
+    {
+        return run_probes(vendor, key, "", &base);
+    }
+
+    verdict
+}
+
+/// Check a local or OpenAI-compatible endpoint (`GET {base}/models`).
+/// Blocking; call off the UI thread.
+pub fn test_endpoint(base_url: &str, key: Option<&str>) -> KeyStatus {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return KeyStatus::NoKey;
+    }
+    let mut headers = Vec::new();
+    let k_trimmed = key.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(k) = k_trimmed {
+        headers.push(bearer(k));
+    }
+    let p = Probe::get(format!("{base}/models"), headers);
+    let (status, body) = run(&p);
+    let verdict = classify(status, &body);
+    match k_trimmed {
+        Some(k) => scrub_status(verdict, k),
+        None => verdict,
+    }
 }
 
 #[cfg(test)]
@@ -600,18 +767,27 @@ mod tests {
             classify(Some(400), r#"{"error":{"message":"bad request"}}"#),
             KeyStatus::Other(m) if m == "bad request (400)"
         ));
-        assert!(matches!(classify(Some(429), ""), KeyStatus::Other(_)));
+        assert_eq!(
+            classify(
+                Some(400),
+                r#"{"error":{"message":"The model 'meta/llama-3.1-8b-instruct' has reached end of life"}}"#
+            ),
+            KeyStatus::BadModel
+        );
+        assert_eq!(classify(Some(410), ""), KeyStatus::BadModel);
+        assert_eq!(classify(Some(429), ""), KeyStatus::RateLimited);
+        assert_eq!(classify(Some(402), ""), KeyStatus::OutOfCredit);
         assert!(matches!(classify(Some(503), ""), KeyStatus::Other(m) if m.contains("503")));
         assert_eq!(
             classify(
                 None,
                 "api.anthropic.com: Network Error: timed out reading response"
             ),
-            KeyStatus::Network("timed out".into())
+            KeyStatus::Network("no response (timed out)".into())
         );
         assert_eq!(
             classify(None, "Dns Failed: resolve dns name 'x'"),
-            KeyStatus::Network("couldn't look up the address (offline?)".into())
+            KeyStatus::Network("offline (DNS unreachable)".into())
         );
     }
 
@@ -626,20 +802,34 @@ mod tests {
 
     #[test]
     fn messages() {
-        assert_eq!(KeyStatus::Working.message("Anthropic", "m"), "Working");
+        assert_eq!(KeyStatus::Working.message("Anthropic", "m"), "Online");
+        assert_eq!(KeyStatus::Working.badge(), "Online");
         assert_eq!(
             KeyStatus::InvalidKey.message("Anthropic", "m"),
-            "Anthropic rejected this key"
+            "Invalid key — Anthropic rejected it"
         );
         assert_eq!(
             KeyStatus::BadModel.message("Anthropic", "x"),
-            "Anthropic doesn't know the model 'x'"
+            "Anthropic doesn't know 'x'"
         );
         assert_eq!(
-            KeyStatus::Network("timed out".into()).message("Anthropic", ""),
-            "Couldn't reach Anthropic: timed out"
+            KeyStatus::RateLimited.message("Anthropic", ""),
+            "Rate limit reached (429)"
         );
-        assert_eq!(KeyStatus::NoKey.message("Groq", ""), "No key saved");
+        assert_eq!(KeyStatus::RateLimited.badge(), "Rate limit reached");
+        assert_eq!(
+            KeyStatus::Network("no response (timed out)".into()).badge(),
+            "No response"
+        );
+        assert_eq!(
+            KeyStatus::Network("connection refused".into()).badge(),
+            "Offline"
+        );
+        assert_eq!(
+            KeyStatus::Network("no response (timed out)".into()).message("Anthropic", ""),
+            "Offline — no response (timed out)"
+        );
+        assert_eq!(KeyStatus::NoKey.message("Groq", ""), "Not set");
     }
 
     #[test]
@@ -662,5 +852,18 @@ mod tests {
         assert_eq!(test_model_for("anthropic", &cfg), "claude-sonnet-x");
         assert_eq!(test_model_for("cartesia", &cfg), "");
         assert_eq!(test_key("openai", "  ", "m", &cfg), KeyStatus::NoKey);
+    }
+
+    #[test]
+    fn picks_available_nvidia_chat_models() {
+        let body = r#"{"data":[
+            {"id":"nvidia/embed-qa-4"},
+            {"id":"nvidia/nvclip"},
+            {"id":"qwen/qwen4-35b-a3b"},
+            {"id":"google/gemma-3-4b-it"},
+            {"id":"nvidia/llama-3.1-nemotron-safety-guard-8b-v3"}
+        ]}"#;
+        let picked = pick_available_nvidia_models(body);
+        assert_eq!(picked, vec!["google/gemma-3-4b-it", "qwen/qwen4-35b-a3b"]);
     }
 }

@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod prompt;
 pub mod providers;
 pub mod replay;
+pub mod routines;
 pub mod safety;
 pub mod tasks;
 pub mod theme;

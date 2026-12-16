@@ -9,14 +9,15 @@
 //! hold mouse [left|right|middle] | release mouse
 //! inspect X Y W H     say "short spoken reply"                done "summary"
 //! task add "..." | task activate ID | task done ID | note "..."
-//! open "Notepad" | open "Downloads"
+//! open "Notepad" | open "Downloads" | open "https://example.com" | open "mailto:a@b.com"
 //! press #N | click #N  type #N "text"  focus #N   (accessibility element N)
 //! point X Y ["label"] | point #N ["label"]        (Guide: show, never act)
 //! circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear   (overlay ink)
 //! ```
 //!
 //! Coordinates are screenshot pixels, or a 0-1000 grid for models that write
-//! that (Gemini); grid lines are validated on the grid and rewritten in pixels.
+//! that (Gemini and Qwen3-VL). Qwen2.5-VL stays in pixels. Grid lines are
+//! validated on the grid and rewritten in pixels.
 //! The parser is lenient with what models actually write: bullets, numbering,
 //! backticks, code fences, commas between numbers, `click(10, 20)` and smart
 //! quotes. Prose lines that do not start with a verb are ignored.
@@ -426,6 +427,254 @@ fn printable(s: &str) -> bool {
     !s.chars().any(|c| c.is_control())
 }
 
+const SCHEME_REFUSED: &str =
+    "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft";
+const URL_INVALID: &str = "open_invalid_url: check the address and encode spaces as %20";
+
+/// Scheme prefix, or None. A Windows drive path (`C:\`, `C:/`) is not a scheme.
+fn url_scheme(name: &str) -> Option<&str> {
+    let b = name.as_bytes();
+    if b.first().is_none_or(|c| !c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'.' | b'-')) {
+        i += 1;
+    }
+    if i >= b.len() || b[i] != b':' {
+        return None;
+    }
+    if i == 1 && b.get(i + 1).is_some_and(|c| *c == b'\\' || *c == b'/') {
+        return None;
+    }
+    Some(&name[..i])
+}
+
+fn allowed_web_scheme(scheme: &str) -> bool {
+    let scheme = scheme.to_ascii_lowercase();
+    matches!(scheme.as_str(), "http" | "https" | "mailto")
+}
+
+/// Spaces, raw `"`, `\`, `<>`, or a `%` that is not two hex digits.
+fn url_has_bad_chars(name: &str) -> bool {
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() || matches!(c, '\\' | '"' | '<' | '>') {
+            return true;
+        }
+        if c == '%' {
+            let Some(a) = chars.next() else {
+                return true;
+            };
+            let Some(b) = chars.next() else {
+                return true;
+            };
+            if !a.is_ascii_hexdigit() || !b.is_ascii_hexdigit() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn hex_val(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
+fn percent_decode(name: &str) -> String {
+    let b = name.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+        {
+            out.push((hex_val(b[i + 1]) << 4) | hex_val(b[i + 2]));
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Python `str.isprintable`: space is printable; controls, separators and
+/// format characters (including bidi overrides) are not.
+fn py_printable(c: char) -> bool {
+    if c == ' ' {
+        return true;
+    }
+    if c.is_control() || c.is_whitespace() || format_or_private(c) {
+        return false;
+    }
+    true
+}
+
+fn format_or_private(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{FEFF}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{E0001}'
+    ) || ('\u{0600}'..='\u{0605}').contains(&c)
+        || ('\u{0890}'..='\u{0891}').contains(&c)
+        || ('\u{200B}'..='\u{200F}').contains(&c)
+        || ('\u{202A}'..='\u{202E}').contains(&c)
+        || ('\u{2060}'..='\u{2064}').contains(&c)
+        || ('\u{2066}'..='\u{206F}').contains(&c)
+        || ('\u{FFF9}'..='\u{FFFB}').contains(&c)
+        || ('\u{E000}'..='\u{F8FF}').contains(&c)
+        || ('\u{F0000}'..='\u{FFFFD}').contains(&c)
+        || ('\u{100000}'..='\u{10FFFD}').contains(&c)
+        || ('\u{E0020}'..='\u{E007F}').contains(&c)
+        || ('\u{13430}'..='\u{1343F}').contains(&c)
+        || ('\u{1BCA0}'..='\u{1BCA3}').contains(&c)
+        || ('\u{1D173}'..='\u{1D17A}').contains(&c)
+}
+
+fn url_decodes_printable(name: &str) -> bool {
+    percent_decode(name).chars().all(py_printable)
+}
+
+fn port_ok(port: &str) -> bool {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let trimmed = port.trim_start_matches('0');
+    if trimmed.is_empty() || trimmed.len() > 5 {
+        return false;
+    }
+    trimmed.parse::<u16>().ok().is_some_and(|n| n >= 1)
+}
+
+fn host_port(netloc: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(inner) = netloc.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?;
+        if port.is_empty() {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    if netloc.contains('[') || netloc.contains(']') {
+        return None;
+    }
+    match netloc.split_once(':') {
+        Some((host, port)) if !host.is_empty() && !port.is_empty() => Some((host, Some(port))),
+        Some(_) => None,
+        None => Some((netloc, None)),
+    }
+}
+
+fn http_error(after_colon: &str) -> Option<&'static str> {
+    let Some(rest) = after_colon.strip_prefix("//") else {
+        return Some(URL_INVALID);
+    };
+    let netloc = match rest.find(['/', '?', '#']) {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    if netloc.is_empty() || netloc.contains('@') || netloc.contains('%') || netloc.ends_with(':')
+    {
+        return Some(URL_INVALID);
+    }
+    let Some((host, port)) = host_port(netloc) else {
+        return Some(URL_INVALID);
+    };
+    if host.is_empty() {
+        return Some(URL_INVALID);
+    }
+    if let Some(p) = port {
+        if !port_ok(p) {
+            return Some(URL_INVALID);
+        }
+    }
+    None
+}
+
+fn mail_address(path: &str) -> bool {
+    let Some((local, domain)) = path.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || path.matches('@').count() != 1 {
+        return false;
+    }
+    if local
+        .chars()
+        .any(|c| matches!(c, '@' | '/' | ':' | ',' | ';' | '?' | '&' | '%'))
+    {
+        return false;
+    }
+    domain
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn mailto_error(after_colon: &str) -> Option<&'static str> {
+    if after_colon.starts_with("//") || after_colon.contains('#') {
+        return Some(URL_INVALID);
+    }
+    let (path, query) = match after_colon.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (after_colon, ""),
+    };
+    if !mail_address(path) {
+        return Some(URL_INVALID);
+    }
+    if query.is_empty() {
+        return None;
+    }
+    for field in query.split('&') {
+        let Some((key, _)) = field.split_once('=') else {
+            return Some(URL_INVALID);
+        };
+        if !matches!(key.to_ascii_lowercase().as_str(), "subject" | "body") {
+            return Some(URL_INVALID);
+        }
+    }
+    None
+}
+
+/// None when `name` is a plain app or folder, or an allowed link.
+/// http, https and mailto only. mailto is an address plus optional subject and body.
+fn link_error(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    let scheme = url_scheme(name)?;
+    if !allowed_web_scheme(scheme) {
+        return Some(SCHEME_REFUSED);
+    }
+    if url_has_bad_chars(name) || !url_decodes_printable(name) {
+        return Some(URL_INVALID);
+    }
+    let after = &name[scheme.len() + 1..];
+    if scheme.eq_ignore_ascii_case("mailto") {
+        mailto_error(after)
+    } else {
+        http_error(after)
+    }
+}
+
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("valid regex"))
 }
@@ -726,8 +975,10 @@ pub fn parse_line(line: &str, ctx: &Ctx) -> Option<Parsed> {
                     || !printable(&text)
                 {
                     bad(&format!(
-                        "open needs an app or folder name (1-{MAX_OPEN_CHARS} printable chars)"
+                        "open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)"
                     ))
+                } else if let Some(reason) = link_error(&text) {
+                    bad(reason)
                 } else {
                     ok(Verb::Open { text })
                 }
@@ -1135,7 +1386,14 @@ pub enum Space {
 
 impl Space {
     pub fn by_model(model: &str) -> Space {
-        if model.to_lowercase().contains("gemini") {
+        let model = model.to_lowercase();
+        // The id after the last slash. Qwen3-VL uses a 0-1000 grid; a pixel
+        // model that merely lives under a Qwen3-VL path does not.
+        let name = model.rsplit('/').next().unwrap_or(model.as_str());
+        if name == "qwen3-vl" || name.starts_with("qwen3-vl:") || name.starts_with("qwen3-vl-") {
+            return Space::Norm1000;
+        }
+        if model.contains("gemini") {
             Space::Norm1000
         } else {
             Space::Pixels
@@ -1762,5 +2020,112 @@ mod tests {
         assert_eq!(round_half_even(2.5), 2);
         assert_eq!(round_half_even(3.5), 4);
         assert_eq!(round_half_even(-2.5), -2);
+    }
+
+    fn opened(line: &str) -> String {
+        match cmd(line).verb {
+            Verb::Open { text } => text,
+            other => panic!("{line:?} -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_names_and_allowed_links() {
+        assert_eq!(opened("open \"Notepad\""), "Notepad");
+        assert_eq!(opened("open \"Downloads\""), "Downloads");
+        assert_eq!(opened("open \"Notes.exe\""), "Notes.exe");
+        assert_eq!(opened("open \"com.apple.Notes\""), "com.apple.Notes");
+        assert_eq!(opened(r#"open "C:\Users\Public""#), r"C:\Users\Public");
+        assert_eq!(opened("open \"https://example.org\""), "https://example.org");
+        assert_eq!(
+            opened("open \"http://example.org/path?q=1\""),
+            "http://example.org/path?q=1"
+        );
+        assert_eq!(
+            opened("open \"HTTPS://Example.org/a#top\""),
+            "HTTPS://Example.org/a#top"
+        );
+        assert_eq!(
+            opened("open \"https://example.org/a%20b?q=1#top\""),
+            "https://example.org/a%20b?q=1#top"
+        );
+        assert_eq!(opened("open \"mailto:a@example.org\""), "mailto:a@example.org");
+        assert_eq!(
+            opened("open \"mailto:a@example.org?subject=Hello%20there&body=See%20you%20at%205\""),
+            "mailto:a@example.org?subject=Hello%20there&body=See%20you%20at%205"
+        );
+    }
+
+    #[test]
+    fn open_rejects_other_schemes_and_bad_links() {
+        for line in [
+            "open \"file:///C:/Windows/notepad.exe\"",
+            "open \"FILE:///etc/passwd\"",
+            "open \"javascript:alert(1)\"",
+            "open \"data:text/plain,hello\"",
+            "open \"custom:abc\"",
+        ] {
+            assert!(
+                rejected(line).contains("use an HTTP or HTTPS link or a mailto draft"),
+                "{line}"
+            );
+        }
+        for line in [
+            "open \"https://example.org/a b\"",
+            "open \"https://example.org/a\\\"b\"",
+            "open \"https://example.org\\\\@evil.example\"",
+            "open \"https://example.org/%zz\"",
+            "open \"https://example.org/%00\"",
+            "open \"https://example.org/%E2%80%AEfdp.exe\"",
+            "open \"https://user:secret@example.org\"",
+            "open \"http://user@example.org\"",
+            "open \"https://example.org:\"",
+            "open \"https://example.org:0\"",
+            "open \"https://example.org:99999\"",
+            "open \"https:///missing\"",
+            "open \"mailto://other@example.org\"",
+            "open \"mailto:a@example.org#fragment\"",
+            "open \"mailto:a@example.org?cc=b@example.org\"",
+            "open \"mailto:a@example.org?bcc=b@example.org\"",
+            "open \"mailto:a@example.org?attach=/etc/passwd\"",
+            "open \"mailto:a@example.org?subject=test%0D%0Aheader\"",
+            "open \"mailto:missing\"",
+            "open \"mailto:a@example.org,b@example.org\"",
+        ] {
+            assert!(
+                rejected(line).contains("check the address and encode spaces as %20"),
+                "{line} -> {}",
+                rejected(line)
+            );
+        }
+    }
+
+    #[test]
+    fn qwen3_vl_uses_norm1000_qwen25_stays_pixels() {
+        assert_eq!(Space::by_model("qwen3-vl"), Space::Norm1000);
+        assert_eq!(Space::by_model("qwen3-vl:4b-instruct"), Space::Norm1000);
+        assert_eq!(Space::by_model("Qwen3-VL-8B-Instruct"), Space::Norm1000);
+        assert_eq!(
+            Space::by_model("Qwen/Qwen3-VL-8B-Instruct-GGUF"),
+            Space::Norm1000
+        );
+        assert_eq!(
+            Space::by_model("qwen/qwen3-vl-32b-instruct"),
+            Space::Norm1000
+        );
+        assert_eq!(Space::by_model("gemini-2.5-flash"), Space::Norm1000);
+        assert_eq!(
+            Space::by_model("google/gemini-3.1-flash-lite"),
+            Space::Norm1000
+        );
+        assert_eq!(Space::by_model("qwen2.5vl:7b"), Space::Pixels);
+        assert_eq!(Space::by_model("qwen2.5-vl"), Space::Pixels);
+        assert_eq!(Space::by_model("qwen3:4b"), Space::Pixels);
+        assert_eq!(Space::by_model("qwen3-vlfoo"), Space::Pixels);
+        assert_eq!(
+            Space::by_model("Qwen3-VL/custom-pixel-model"),
+            Space::Pixels
+        );
+        assert_eq!(Space::by_model("claude-haiku"), Space::Pixels);
     }
 }

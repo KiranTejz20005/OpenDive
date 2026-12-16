@@ -1,7 +1,8 @@
 //! The visible parts: a tray icon with a menu, a click-through overlay that
-//! shows where OpenDive acts and what it is doing (excluded from its own
-//! screenshots), a small "Ask OpenDive" box, and Yes/No confirmations. Plain
-//! Win32 and GDI, set in the bundled Geist, light or dark like Windows.
+//! shows where OpenDive acts (excluded from its own screenshots), the notch
+//! at the top of the screen (type, talk, pick a model), a small text box,
+//! and Yes/No confirmations. Plain Win32 and GDI, set in the bundled Geist,
+//! light or dark like Windows.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -22,7 +23,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETPASSWORDCHAR, ODS_FOCUS, ODS_SELECTED,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, SetFocus, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT,
+};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
@@ -31,8 +35,8 @@ use windows::core::PCWSTR;
 
 use super::paint::{self, Obj, Weight};
 use super::{from_wide, wide};
-use crate::config::Mode;
-use crate::theme::{self, Activity, COLOR_KEY, Palette, geist_covers, scale};
+use crate::config::{Mode, PRESETS};
+use crate::theme::{self, Activity, COLOR_KEY, NotchMode, Palette, geist_covers, scale};
 
 /// A drawing on the overlay, in screen pixels.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,10 +80,17 @@ impl OverlayState {
     }
 }
 
-/// What the tray menu asks the app to do.
+/// What the tray menu and the notch ask the app to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrayCmd {
-    Ask,
+    /// Open the notch and focus it so the user can type.
+    FocusNotch,
+    /// Run this text on the agent.
+    Submit(String),
+    /// Start the microphone, or stop it and transcribe.
+    ToggleTalk,
+    /// Switch the planner to this provider spec.
+    SetProvider(String),
     Mode(Mode),
     ToggleLive,
     ToggleSpeak,
@@ -102,6 +113,7 @@ pub struct MenuState {
 
 static OVERLAY: Mutex<Option<OverlayState>> = Mutex::new(None);
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static NOTCH_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static MENU: Mutex<MenuState> = Mutex::new(MenuState {
     mode: Mode::DryRun,
@@ -113,8 +125,14 @@ static EVENTS: OnceLock<Mutex<Sender<TrayCmd>>> = OnceLock::new();
 
 const WM_REDRAW: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
+const WM_NOTCH: u32 = WM_APP + 3;
+const WM_NOTCH_FOCUS: u32 = WM_APP + 4;
 /// Fades an idle status line after `theme::status_hold_ms`.
 const HIDE_TIMER: usize = 1;
+/// Blinks the command-bar caret.
+const CARET_TIMER: usize = 2;
+const NOTCH_HINT: &str = "Tell OpenDive what to do\u{2026}";
+const NOTCH_MAX_CHARS: usize = 2000;
 
 fn with_overlay(f: impl FnOnce(&mut OverlayState)) {
     if let Ok(mut g) = OVERLAY.lock() {
@@ -126,6 +144,7 @@ fn with_overlay(f: impl FnOnce(&mut OverlayState)) {
             let _ = PostMessageW(Some(HWND(h as *mut _)), WM_REDRAW, WPARAM(0), LPARAM(0));
         }
     }
+    post_notch(WM_NOTCH);
 }
 
 pub fn overlay_add(s: Shape) {
@@ -141,15 +160,15 @@ pub fn overlay_clear() {
     with_overlay(|o| o.shapes.clear());
 }
 
-/// The status pill at the top of the screen; empty hides it. While idle it
-/// fades after a few seconds.
+/// Status text for the notch; empty hides it once listening and working are
+/// off. While idle it fades after a few seconds.
 pub fn overlay_status(text: &str) {
     let t = theme::clip(text, 140);
     with_overlay(|o| o.status = t);
 }
 
-/// The red "listening" dot. Turning it on clears the old status line, which
-/// no longer describes what is happening.
+/// The notch's listening pill. Turning it on clears the old status line,
+/// which no longer describes what is happening.
 pub fn overlay_listening(on: bool) {
     with_overlay(|o| {
         if on && !o.listening {
@@ -159,7 +178,7 @@ pub fn overlay_listening(on: bool) {
     });
 }
 
-/// The blue "working" dot, while a request runs.
+/// The notch shows a working line while a request runs.
 pub fn overlay_working(on: bool) {
     with_overlay(|o| o.working = on);
 }
@@ -388,56 +407,12 @@ fn draw_shape(hdc: HDC, s: &Shape, origin: (i32, i32), bounds: (i32, i32), pal: 
     }
 }
 
-/// The status pill: top centre of the primary monitor's work area, a state
-/// dot (red listening, blue working, grey idle) and one line of Geist.
-fn draw_status(hdc: HDC, line: &str, activity: Activity, origin: (i32, i32), pal: &Palette) {
-    let dpi = paint::dpi_at(None);
-    let work = paint::work_area_at(None);
-    let px = |v| scale(v, dpi);
-    let f = paint::font(px(14), Weight::Medium, geist_covers(line));
-    let _f = paint::select(hdc, f.0);
-    let (tw, _) = paint::measure(hdc, line, 0, DT_SINGLELINE);
-    let work_w = work.right - work.left;
-    let tw = tw.min((work_w - px(96)).min(px(900)).max(px(120)));
-    let (pad_l, pad_r, dot, gap) = (px(16), px(18), px(8), px(10));
-    let h = px(40).max(paint::line_height(hdc) + px(16));
-    let w = pad_l + dot + gap + tw + pad_r;
-    let left = work.left + (work_w - w) / 2 - origin.0;
-    let top = work.top + px(14) - origin.1;
-    let pill = RECT {
-        left,
-        top,
-        right: left + w,
-        bottom: top + h,
-    };
-    paint::round_rect(hdc, pill, h / 2, Some(pal.card), Some(pal.input));
-    let (cx, cy) = (left + pad_l + dot / 2, top + h / 2);
-    let color = match activity {
-        Activity::Listening => {
-            paint::dot(hdc, cx, cy, dot / 2 + px(3), pal.recording_soft);
-            pal.recording
-        }
-        Activity::Working => pal.accent,
-        Activity::Idle => pal.muted_foreground,
-    };
-    paint::dot(hdc, cx, cy, dot / 2, color);
-    let text_rc = RECT {
-        left: left + pad_l + dot + gap,
-        right: pill.right - pad_r,
-        ..pill
-    };
-    paint::text(hdc, text_rc, line, pal.foreground, ONE_LINE);
-}
-
 fn paint(hwnd: HWND) {
     let vs = virtual_screen();
     let origin = (vs.left, vs.top);
     let bounds = (vs.right - vs.left, vs.bottom - vs.top);
-    let (shapes, status, activity) = match OVERLAY.lock() {
-        Ok(g) => match g.as_ref() {
-            Some(o) => (o.shapes.clone(), o.status.clone(), o.activity()),
-            None => (Vec::new(), String::new(), Activity::Idle),
-        },
+    let shapes = match OVERLAY.lock() {
+        Ok(g) => g.as_ref().map(|o| o.shapes.clone()).unwrap_or_default(),
         Err(_) => return,
     };
     let pal = theme::palette(paint::dark_mode());
@@ -453,9 +428,6 @@ fn paint(hwnd: HWND) {
         }
         for s in &shapes {
             draw_shape(hdc, s, origin, bounds, pal);
-        }
-        if let Some(line) = theme::status_line(&status, activity) {
-            draw_status(hdc, &line, activity, origin, pal);
         }
         let _ = EndPaint(hwnd, &ps);
     }
@@ -500,6 +472,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 );
                 let _ = InvalidateRect(Some(hwnd), None, true);
             }
+            // The overlay is full-screen and topmost; put the notch back
+            // above it so its clicks are not covered.
+            raise_notch();
             schedule_hide(hwnd);
             LRESULT(0)
         }
@@ -519,6 +494,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
+                post_notch(WM_NOTCH);
             }
             LRESULT(0)
         }
@@ -564,6 +540,940 @@ fn create_overlay() {
         let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         OVERLAY_HWND.store(h.0 as isize, Ordering::SeqCst);
+    }
+}
+
+// ---------- notch ----------
+//
+// A pill only as big as what it draws, keyed with COLOR_KEY like the
+// overlay. It is topmost and a tool window, and left out of screenshots.
+// It is not WS_EX_TRANSPARENT (it takes clicks) and not WS_EX_NOACTIVATE
+// (the command bar takes the keyboard).
+
+struct NotchState {
+    expanded: bool,
+    text: String,
+    /// Caret, in characters.
+    caret: usize,
+    lead: Option<u16>,
+    provider: String,
+    first_action: String,
+    caret_on: bool,
+    saw_listen: bool,
+    saw_work: bool,
+}
+
+static NOTCH: Mutex<NotchState> = Mutex::new(NotchState {
+    expanded: false,
+    text: String::new(),
+    caret: 0,
+    lead: None,
+    provider: String::new(),
+    first_action: String::new(),
+    caret_on: false,
+    saw_listen: false,
+    saw_work: false,
+});
+
+struct Geom {
+    mode: NotchMode,
+    size: (i32, i32),
+    pill: RECT,
+    spark: RECT,
+    text: RECT,
+    wave: RECT,
+    model: RECT,
+    chevron: RECT,
+    caption_rc: RECT,
+    body: String,
+    placeholder: bool,
+    model_name: String,
+    caption: String,
+    caret: usize,
+    caret_on: bool,
+}
+
+fn post_notch(msg: u32) {
+    let h = NOTCH_HWND.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn raise_notch() {
+    let h = NOTCH_HWND.load(Ordering::SeqCst);
+    if h == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(h as *mut _),
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+        );
+    }
+}
+
+/// Open the command bar and focus it. Safe to call from any thread.
+pub fn focus_notch() {
+    post_notch(WM_NOTCH_FOCUS);
+}
+
+/// The model name drawn in the command bar.
+pub fn set_notch_provider(spec: &str) {
+    if let Ok(mut n) = NOTCH.lock() {
+        n.provider = spec.to_string();
+    }
+    post_notch(WM_NOTCH);
+}
+
+/// The "first action …" caption. `None` clears it.
+pub fn set_notch_first_action(label: Option<&str>) {
+    if let Ok(mut n) = NOTCH.lock() {
+        n.first_action = label.unwrap_or("").to_string();
+    }
+    post_notch(WM_NOTCH);
+}
+
+fn overlay_flags() -> (String, bool, bool) {
+    match OVERLAY.lock() {
+        Ok(g) => match g.as_ref() {
+            Some(o) => (o.status.clone(), o.listening, o.working),
+            None => (String::new(), false, false),
+        },
+        Err(_) => (String::new(), false, false),
+    }
+}
+
+fn note_activity(n: &mut NotchState, listening: bool, working: bool) {
+    // A run or a recording takes the pill back from the command bar. Opening
+    // the bar during a run sets the flags first, so that click is kept.
+    if listening && !n.saw_listen {
+        n.expanded = false;
+    }
+    if working && !n.saw_work {
+        n.expanded = false;
+    }
+    n.saw_listen = listening;
+    n.saw_work = working;
+}
+
+fn flat_line(s: &str) -> String {
+    s.trim().replace(['\r', '\n'], " ")
+}
+
+fn caret_byte(text: &str, caret: usize) -> usize {
+    text.char_indices()
+        .nth(caret)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len())
+}
+
+fn insert_char(n: &mut NotchState, ch: char) {
+    if ch.is_control() || n.text.chars().count() >= NOTCH_MAX_CHARS {
+        return;
+    }
+    let i = caret_byte(&n.text, n.caret);
+    n.text.insert(i, ch);
+    n.caret += 1;
+    n.caret_on = true;
+}
+
+fn push_utf16(n: &mut NotchState, u: u16) {
+    if (0xD800..=0xDBFF).contains(&u) {
+        n.lead = Some(u);
+        return;
+    }
+    let ch = if let Some(lead) = n.lead.take() {
+        if (0xDC00..=0xDFFF).contains(&u) {
+            char::from_u32(0x10000 + (((lead as u32 - 0xD800) << 10) | (u as u32 - 0xDC00)))
+        } else {
+            char::from_u32(u as u32)
+        }
+    } else if (0xDC00..=0xDFFF).contains(&u) {
+        None
+    } else {
+        char::from_u32(u as u32)
+    };
+    if let Some(ch) = ch {
+        insert_char(n, ch);
+    }
+}
+
+fn backspace(n: &mut NotchState) {
+    if n.caret == 0 {
+        return;
+    }
+    n.caret -= 1;
+    let i = caret_byte(&n.text, n.caret);
+    n.text.remove(i);
+    n.caret_on = true;
+}
+
+fn delete_forward(n: &mut NotchState) {
+    let i = caret_byte(&n.text, n.caret);
+    if i >= n.text.len() {
+        return;
+    }
+    n.text.remove(i);
+    n.caret_on = true;
+}
+
+fn move_caret(n: &mut NotchState, caret: usize) {
+    n.caret = caret.min(n.text.chars().count());
+    n.caret_on = true;
+}
+
+fn notch_origin(w: i32) -> (i32, i32) {
+    let work = paint::work_area_at(None);
+    let y = work.top + scale(6, paint::dpi_at(None));
+    let x = work.left + (work.right - work.left - w) / 2;
+    (x, y)
+}
+
+fn geom(hwnd: HWND) -> Geom {
+    let (status, listening, working) = overlay_flags();
+    let Some(snap) = (|| {
+        let Ok(mut n) = NOTCH.lock() else {
+            return None;
+        };
+        note_activity(&mut n, listening, working);
+        Some((
+            n.expanded,
+            n.text.clone(),
+            n.caret,
+            n.provider.clone(),
+            n.first_action.clone(),
+            n.caret_on,
+        ))
+    })() else {
+        return rest_geom();
+    };
+    let (expanded, text, caret, provider, first_action, caret_on) = snap;
+    let mode = theme::notch_mode(expanded, listening, working, !status.is_empty());
+    let dpi = paint::dpi_at(None);
+    let px = |v| scale(v, dpi);
+    let model_name = theme::model_label(&provider);
+    let caption = if matches!(mode, NotchMode::Bar | NotchMode::Work) {
+        first_action
+    } else {
+        String::new()
+    };
+    let body = match mode {
+        NotchMode::Listen => "Listening".to_string(),
+        NotchMode::Work => {
+            let raw = theme::status_line(&status, Activity::of(false, working))
+                .unwrap_or_else(|| "Working…".into());
+            let line = flat_line(&raw);
+            if line.is_empty() {
+                "Working…".into()
+            } else {
+                line
+            }
+        }
+        _ => text.clone(),
+    };
+    let (model_w, work_w, cap_w) = measure_notch(hwnd, px(12), px(13), px(10), &model_name, &body, &caption);
+    let (w, h) = match mode {
+        NotchMode::Rest => (px(theme::NOTCH_REST_W), px(theme::NOTCH_REST_H)),
+        NotchMode::Listen => (px(theme::NOTCH_LISTEN_W), px(theme::NOTCH_LISTEN_H)),
+        NotchMode::Bar => (px(theme::NOTCH_BAR_W), px(theme::NOTCH_BAR_H)),
+        NotchMode::Work => {
+            let pad = px(12);
+            let inner = pad + px(18) + px(8) + work_w + pad;
+            let mut width = inner.clamp(px(theme::NOTCH_LISTEN_W), px(theme::NOTCH_WORK_MAX_W));
+            if !caption.is_empty() {
+                width = width.max(cap_w).min(px(theme::NOTCH_BAR_W));
+            }
+            (width, px(theme::NOTCH_WORK_H))
+        }
+    };
+    let mut size_h = h;
+    let caption_rc = if caption.is_empty() {
+        RECT::default()
+    } else {
+        let gap = px(3);
+        let ch = px(14);
+        size_h += gap + ch;
+        RECT {
+            left: 0,
+            top: h + gap,
+            right: w,
+            bottom: h + gap + ch,
+        }
+    };
+    let spark_w = px(18);
+    let spark = if mode == NotchMode::Rest {
+        rect((w - spark_w) / 2, (h - spark_w) / 2, spark_w, spark_w)
+    } else {
+        rect(px(12), (h - spark_w) / 2, spark_w, spark_w)
+    };
+    let (text_rc, wave, model, chevron) = if mode == NotchMode::Bar {
+        let pad_r = px(12);
+        let gap = px(8);
+        let chev_w = px(8);
+        let right = w - pad_r;
+        let chevron = rect(right - chev_w, (h - px(5)) / 2, chev_w, px(5));
+        let mw = model_w.min(px(120)).max(px(24));
+        let model = RECT {
+            left: chevron.left - px(6) - mw,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let wave = rect(model.left - gap - px(28), 0, px(28), h);
+        let text_left = spark.right + gap;
+        let text_w = (wave.left - gap - text_left).max(px(24));
+        (rect(text_left, 0, text_w, h), wave, model, chevron)
+    } else if mode == NotchMode::Listen || mode == NotchMode::Work {
+        let text_left = spark.right + px(8);
+        let text_w = (w - px(12) - text_left).max(px(8));
+        (
+            rect(text_left, 0, text_w, h),
+            RECT::default(),
+            RECT::default(),
+            RECT::default(),
+        )
+    } else {
+        (
+            RECT::default(),
+            RECT::default(),
+            RECT::default(),
+            RECT::default(),
+        )
+    };
+    Geom {
+        mode,
+        size: (w, size_h),
+        pill: RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        spark,
+        text: text_rc,
+        wave,
+        model,
+        chevron,
+        caption_rc,
+        body,
+        placeholder: mode == NotchMode::Bar && text.is_empty(),
+        model_name,
+        caption,
+        caret: caret.min(text.chars().count()),
+        caret_on,
+    }
+}
+
+fn rest_geom() -> Geom {
+    let dpi = paint::dpi_at(None);
+    let w = scale(theme::NOTCH_REST_W, dpi);
+    let h = scale(theme::NOTCH_REST_H, dpi);
+    let s = scale(18, dpi);
+    Geom {
+        mode: NotchMode::Rest,
+        size: (w, h),
+        pill: RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        spark: rect((w - s) / 2, (h - s) / 2, s, s),
+        text: RECT::default(),
+        wave: RECT::default(),
+        model: RECT::default(),
+        chevron: RECT::default(),
+        caption_rc: RECT::default(),
+        body: String::new(),
+        placeholder: false,
+        model_name: String::new(),
+        caption: String::new(),
+        caret: 0,
+        caret_on: false,
+    }
+}
+
+fn measure_notch(
+    hwnd: HWND,
+    model_px: i32,
+    body_px: i32,
+    cap_px: i32,
+    model: &str,
+    body: &str,
+    caption: &str,
+) -> (i32, i32, i32) {
+    unsafe {
+        let dc = GetDC(Some(hwnd));
+        if dc.is_invalid() {
+            return (model_px * 8, body_px * 8, cap_px * 12);
+        }
+        let model_w = {
+            let f = paint::font(model_px, Weight::Medium, geist_covers(model));
+            let _s = paint::select(dc, f.0);
+            paint::measure(dc, model, 0, DT_SINGLELINE).0
+        };
+        let body_w = {
+            let f = paint::font(body_px, Weight::Medium, geist_covers(body));
+            let _s = paint::select(dc, f.0);
+            paint::measure(dc, body, 0, DT_SINGLELINE).0
+        };
+        let cap_w = if caption.is_empty() {
+            0
+        } else {
+            let f = paint::font(cap_px, Weight::Regular, geist_covers(caption));
+            let _s = paint::select(dc, f.0);
+            paint::measure(dc, caption, 0, DT_SINGLELINE).0 + cap_px * 2
+        };
+        ReleaseDC(Some(hwnd), dc);
+        (model_w, body_w, cap_w)
+    }
+}
+
+/// The slice of `chars` that fits in `max_w` and still contains `caret`.
+fn fit_slice(chars: &[char], caret: usize, max_w: i32, measure: &mut dyn FnMut(&str) -> i32) -> (usize, usize) {
+    let n = chars.len();
+    if n == 0 || max_w <= 0 {
+        return (0, 0);
+    }
+    let caret = caret.min(n);
+    let all: String = chars.iter().collect();
+    if measure(&all) <= max_w {
+        return (0, n);
+    }
+    let mut lo = caret;
+    let mut hi = caret;
+    loop {
+        let mut grew = false;
+        if hi < n {
+            let s: String = chars[lo..hi + 1].iter().collect();
+            if measure(&s) <= max_w {
+                hi += 1;
+                grew = true;
+            }
+        }
+        if lo > 0 {
+            let s: String = chars[lo - 1..hi].iter().collect();
+            if measure(&s) <= max_w {
+                lo -= 1;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    (lo, hi)
+}
+
+fn draw_spark(hdc: HDC, r: RECT, dpi: u32) {
+    let f = paint::font(scale(16, dpi), Weight::Medium, true);
+    let _f = paint::select(hdc, f.0);
+    paint::text(
+        hdc,
+        r,
+        "*",
+        theme::NOTCH_ORANGE,
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+    );
+}
+
+fn draw_bars(hdc: HDC, hit: RECT, dpi: u32) {
+    let px = |v| scale(v, dpi);
+    let h = px(14);
+    let top = (hit.top + hit.bottom - h) / 2;
+    let inset = px(4);
+    let area = RECT {
+        left: hit.left + inset,
+        top,
+        right: hit.right - inset,
+        bottom: top + h,
+    };
+    let width = (area.right - area.left).max(8);
+    let gap = px(2).max(1);
+    let bar_w = ((width - 3 * gap) / 4).max(1);
+    let fracs = [5, 12, 7, 10];
+    let mid = (area.top + area.bottom) / 2;
+    let mut x = area.left + (width - (4 * bar_w + 3 * gap)) / 2;
+    for frac in fracs {
+        let bh = (h * frac / 12).max(2);
+        let bar = RECT {
+            left: x,
+            top: mid - bh / 2,
+            right: x + bar_w,
+            bottom: mid - bh / 2 + bh,
+        };
+        paint::round_rect(hdc, bar, bar_w / 2, Some(theme::NOTCH_ORANGE), None);
+        x += bar_w + gap;
+    }
+}
+
+fn draw_chevron(hdc: HDC, r: RECT, dpi: u32) {
+    let pen = paint::pen(scale(1, dpi).max(1), theme::NOTCH_TEXT);
+    let _p = paint::select(hdc, pen.0);
+    let mid = (r.left + r.right) / 2;
+    unsafe {
+        let _ = MoveToEx(hdc, r.left, r.top, None);
+        let _ = LineTo(hdc, mid, r.bottom);
+        let _ = MoveToEx(hdc, mid, r.bottom, None);
+        let _ = LineTo(hdc, r.right, r.top);
+    }
+}
+
+fn draw_caret(hdc: HDC, text_rc: RECT, x: i32, dpi: u32) {
+    let h = paint::line_height(hdc).min((text_rc.bottom - text_rc.top - scale(10, dpi)).max(2));
+    let mid = (text_rc.top + text_rc.bottom) / 2;
+    let w = scale(1, dpi).max(1);
+    let left = x.min(text_rc.right - w).max(text_rc.left);
+    let r = RECT {
+        left,
+        top: mid - h / 2,
+        right: left + w,
+        bottom: mid + h / 2,
+    };
+    let b = paint::brush(theme::NOTCH_TEXT);
+    unsafe {
+        FillRect(hdc, &r, HBRUSH(b.0.0));
+    }
+}
+
+fn paint_notch(hwnd: HWND) {
+    let g = geom(hwnd);
+    let dpi = paint::dpi_at(None);
+    let px = |v| scale(v, dpi);
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        {
+            let key = paint::brush(COLOR_KEY);
+            FillRect(hdc, &ps.rcPaint, HBRUSH(key.0.0));
+        }
+        let radius = (g.pill.bottom - g.pill.top) / 2;
+        paint::round_rect(hdc, g.pill, radius, Some(theme::NOTCH_FILL), None);
+        draw_spark(hdc, g.spark, dpi);
+        match g.mode {
+            NotchMode::Rest => {}
+            NotchMode::Listen | NotchMode::Work => {
+                let f = paint::font(px(13), Weight::Medium, geist_covers(&g.body));
+                let _f = paint::select(hdc, f.0);
+                paint::text(hdc, g.text, &g.body, theme::NOTCH_TEXT, ONE_LINE);
+            }
+            NotchMode::Bar => {
+                draw_bars(hdc, g.wave, dpi);
+                {
+                    let label_rc = RECT {
+                        left: g.model.left,
+                        top: g.model.top,
+                        right: g.chevron.left - px(4),
+                        bottom: g.model.bottom,
+                    };
+                    let f = paint::font(px(12), Weight::Medium, geist_covers(&g.model_name));
+                    let _f = paint::select(hdc, f.0);
+                    paint::text(hdc, label_rc, &g.model_name, theme::NOTCH_TEXT, ONE_LINE);
+                }
+                draw_chevron(hdc, g.chevron, dpi);
+                let shown = if g.placeholder { NOTCH_HINT } else { g.body.as_str() };
+                let ink = if g.placeholder {
+                    theme::NOTCH_PLACEHOLDER
+                } else {
+                    theme::NOTCH_TEXT
+                };
+                let f = paint::font(px(14), Weight::Regular, geist_covers(shown));
+                let _f = paint::select(hdc, f.0);
+                if g.placeholder {
+                    paint::text(hdc, g.text, NOTCH_HINT, ink, ONE_LINE);
+                    if g.caret_on && GetFocus() == hwnd {
+                        draw_caret(hdc, g.text, g.text.left, dpi);
+                    }
+                } else {
+                    let chars: Vec<char> = g.body.chars().collect();
+                    let max_w = (g.text.right - g.text.left).max(1);
+                    let mut measure = |s: &str| paint::measure(hdc, s, 0, DT_SINGLELINE).0;
+                    let (lo, hi) = fit_slice(&chars, g.caret, max_w, &mut measure);
+                    let vis: String = chars[lo..hi].iter().collect();
+                    paint::text(hdc, g.text, &vis, ink, ONE_LINE);
+                    if g.caret_on && GetFocus() == hwnd {
+                        let end = g.caret.min(hi);
+                        let prefix: String = chars[lo..end].iter().collect();
+                        let x = g.text.left + paint::measure(hdc, &prefix, 0, DT_SINGLELINE).0;
+                        draw_caret(hdc, g.text, x, dpi);
+                    }
+                }
+            }
+        }
+        if g.caption_rc.bottom > g.caption_rc.top && !g.caption.is_empty() {
+            let f = paint::font(px(10), Weight::Regular, geist_covers(&g.caption));
+            let _f = paint::select(hdc, f.0);
+            let tw = paint::measure(hdc, &g.caption, 0, DT_SINGLELINE).0;
+            let pad = px(6);
+            let cw = tw + pad * 2;
+            let r = RECT {
+                left: (g.caption_rc.right - cw).max(g.caption_rc.left),
+                top: g.caption_rc.top,
+                right: g.caption_rc.right,
+                bottom: g.caption_rc.bottom,
+            };
+            let cr = (r.bottom - r.top) / 2;
+            paint::round_rect(hdc, r, cr, Some(theme::NOTCH_FILL), None);
+            paint::text(
+                hdc,
+                r,
+                &g.caption,
+                theme::NOTCH_PLACEHOLDER,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+            );
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn place_notch(hwnd: HWND, activate: bool) {
+    let g = geom(hwnd);
+    let (x, y) = notch_origin(g.size.0);
+    let flags = if activate {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_SHOWWINDOW | SWP_NOACTIVATE
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            g.size.0.max(1),
+            g.size.1.max(1),
+            flags,
+        );
+        if g.mode != NotchMode::Bar {
+            let _ = KillTimer(Some(hwnd), CARET_TIMER);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+fn redraw_notch(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+fn begin_edit(hwnd: HWND) {
+    let (_, listening, working) = overlay_flags();
+    if let Ok(mut n) = NOTCH.lock() {
+        n.saw_listen = listening;
+        n.saw_work = working;
+        n.expanded = true;
+        n.caret = n.text.chars().count();
+        n.caret_on = true;
+        n.lead = None;
+    }
+    place_notch(hwnd, true);
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        SetTimer(Some(hwnd), CARET_TIMER, 530, None);
+    }
+}
+
+fn collapse_notch(hwnd: HWND) {
+    if let Ok(mut n) = NOTCH.lock() {
+        n.expanded = false;
+        n.caret_on = false;
+        n.lead = None;
+    }
+    unsafe {
+        let _ = KillTimer(Some(hwnd), CARET_TIMER);
+    }
+    place_notch(hwnd, false);
+}
+
+fn submit_notch(hwnd: HWND) {
+    let text = {
+        let Ok(mut n) = NOTCH.lock() else {
+            return;
+        };
+        if !n.expanded {
+            return;
+        }
+        let t = n.text.trim().to_string();
+        if t.is_empty() {
+            return;
+        }
+        n.text.clear();
+        n.caret = 0;
+        n.lead = None;
+        t
+    };
+    collapse_notch(hwnd);
+    send(TrayCmd::Submit(text));
+}
+
+fn on_notch_key(hwnd: HWND, key: u16) {
+    if key == VK_ESCAPE.0 {
+        let busy = overlay_flags().2;
+        collapse_notch(hwnd);
+        if busy {
+            send(TrayCmd::Stop);
+        }
+        return;
+    }
+    let open = NOTCH.lock().ok().map(|n| n.expanded).unwrap_or(false);
+    if !open {
+        return;
+    }
+    if key == VK_RETURN.0 {
+        submit_notch(hwnd);
+        return;
+    }
+    let mut changed = false;
+    if let Ok(mut n) = NOTCH.lock() {
+        let count = n.text.chars().count();
+        if key == VK_BACK.0 {
+            backspace(&mut n);
+            changed = true;
+        } else if key == VK_DELETE.0 {
+            delete_forward(&mut n);
+            changed = true;
+        } else if key == VK_LEFT.0 {
+            let prev = n.caret.saturating_sub(1);
+            move_caret(&mut n, prev);
+            changed = true;
+        } else if key == VK_RIGHT.0 {
+            let next = n.caret + 1;
+            move_caret(&mut n, next);
+            changed = true;
+        } else if key == VK_HOME.0 {
+            move_caret(&mut n, 0);
+            changed = true;
+        } else if key == VK_END.0 {
+            move_caret(&mut n, count);
+            changed = true;
+        }
+    }
+    if changed {
+        unsafe {
+            SetTimer(Some(hwnd), CARET_TIMER, 530, None);
+        }
+        redraw_notch(hwnd);
+    }
+}
+
+fn on_notch_char(hwnd: HWND, u: u16) {
+    if u < 0x20 {
+        return;
+    }
+    let typed = if let Ok(mut n) = NOTCH.lock() {
+        if !n.expanded {
+            false
+        } else {
+            push_utf16(&mut n, u);
+            true
+        }
+    } else {
+        false
+    };
+    if typed {
+        unsafe {
+            SetTimer(Some(hwnd), CARET_TIMER, 530, None);
+        }
+        redraw_notch(hwnd);
+    }
+}
+
+fn pt_in(r: RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn lp_xy(lp: LPARAM) -> (i32, i32) {
+    let x = (lp.0 & 0xFFFF) as i16 as i32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+fn on_notch_click(hwnd: HWND, x: i32, y: i32) {
+    let g = geom(hwnd);
+    match g.mode {
+        NotchMode::Listen => send(TrayCmd::ToggleTalk),
+        NotchMode::Bar => {
+            if pt_in(g.wave, x, y) {
+                collapse_notch(hwnd);
+                send(TrayCmd::ToggleTalk);
+            } else if pt_in(g.model, x, y) {
+                show_providers(hwnd, g.model);
+            } else {
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
+        }
+        NotchMode::Rest | NotchMode::Work => begin_edit(hwnd),
+    }
+}
+
+const ID_PRESET: usize = 300;
+
+fn show_providers(hwnd: HWND, anchor: RECT) {
+    let current = NOTCH
+        .lock()
+        .ok()
+        .map(|n| n.provider.clone())
+        .unwrap_or_default();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        for (i, (label, spec)) in PRESETS.iter().enumerate() {
+            append(menu, ID_PRESET + i, label, current == *spec);
+        }
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut wr);
+        let _ = SetForegroundWindow(hwnd);
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            wr.left + anchor.left,
+            wr.top + anchor.bottom + 4,
+            None,
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        if let Some((_, spec)) = id.checked_sub(ID_PRESET).and_then(|i| PRESETS.get(i)) {
+            send(TrayCmd::SetProvider((*spec).to_string()));
+        }
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            paint_notch(hwnd);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NOTCH => {
+            place_notch(hwnd, false);
+            LRESULT(0)
+        }
+        WM_NOTCH_FOCUS => {
+            begin_edit(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lp_xy(lp);
+            on_notch_click(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            show_menu(hwnd);
+            if NOTCH.lock().ok().map(|n| n.expanded).unwrap_or(false) {
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
+            LRESULT(0)
+        }
+        // Right-click already opened the tray menu on WM_RBUTTONUP.
+        WM_CONTEXTMENU => LRESULT(0),
+        WM_KEYDOWN => {
+            on_notch_key(hwnd, wp.0 as u16);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            on_notch_char(hwnd, wp.0 as u16);
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            if NOTCH.lock().ok().map(|n| n.expanded).unwrap_or(false) {
+                if let Ok(mut n) = NOTCH.lock() {
+                    n.caret_on = true;
+                }
+                unsafe {
+                    SetTimer(Some(hwnd), CARET_TIMER, 530, None);
+                }
+                redraw_notch(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            if let Ok(mut n) = NOTCH.lock() {
+                n.caret_on = false;
+            }
+            unsafe {
+                let _ = KillTimer(Some(hwnd), CARET_TIMER);
+            }
+            redraw_notch(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == CARET_TIMER => {
+            let open = if let Ok(mut n) = NOTCH.lock() {
+                n.caret_on = !n.caret_on;
+                n.expanded
+            } else {
+                false
+            };
+            if open && unsafe { GetFocus() } == hwnd {
+                redraw_notch(hwnd);
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), CARET_TIMER);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_GETDLGCODE => LRESULT((DLGC_WANTCHARS | DLGC_WANTARROWS | DLGC_WANTALLKEYS) as isize),
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_NOTCH, WPARAM(0), LPARAM(0));
+            }
+            if msg == WM_DPICHANGED {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn create_notch() {
+    let class = register("OpenDiveNotch", Some(notch_proc), WNDCLASS_STYLES(0));
+    unsafe {
+        let inst = GetModuleHandleW(None).unwrap_or_default();
+        // No WS_EX_TRANSPARENT: the pill must receive clicks.
+        // No WS_EX_NOACTIVATE: the command bar must take keyboard focus.
+        let Ok(h) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            PCWSTR(class.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(inst.into()),
+            None,
+        ) else {
+            return;
+        };
+        let _ = SetLayeredWindowAttributes(h, COLORREF(COLOR_KEY.colorref()), 255, LWA_COLORKEY);
+        let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        NOTCH_HWND.store(h.0 as isize, Ordering::SeqCst);
+        place_notch(h, false);
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
     }
 }
 
@@ -701,7 +1611,7 @@ fn show_menu(hwnd: HWND) {
         );
         separator(menu);
         append(menu, 30, "API keys…", false);
-        append(menu, 31, "Open settings file", false);
+        append(menu, 31, "Settings…", false);
         append(menu, 32, "Open run logs", false);
         separator(menu);
         append(menu, 40, "Stop\tEsc twice", false);
@@ -725,7 +1635,7 @@ fn show_menu(hwnd: HWND) {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         let cmd = match id {
-            ID_ASK => Some(TrayCmd::Ask),
+            ID_ASK => Some(TrayCmd::FocusNotch),
             i if (ID_MODE..ID_MODE + MODES.len()).contains(&i) => {
                 Some(TrayCmd::Mode(MODES[i - ID_MODE].0))
             }
@@ -749,7 +1659,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         WM_TRAY => {
             match (lp.0 as u32) & 0xFFFF {
-                WM_LBUTTONUP => send(TrayCmd::Ask),
+                WM_LBUTTONUP => send(TrayCmd::FocusNotch),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
                 _ => {}
             }
@@ -759,6 +1669,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             unsafe {
                 let nid = icon_data(hwnd);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let n = NOTCH_HWND.swap(0, Ordering::SeqCst);
+                if n != 0 {
+                    let _ = DestroyWindow(HWND(n as *mut _));
+                }
                 let o = OVERLAY_HWND.swap(0, Ordering::SeqCst);
                 if o != 0 {
                     let _ = DestroyWindow(HWND(o as *mut _));
@@ -778,6 +1692,7 @@ pub fn run_ui(events: Sender<TrayCmd>) {
     let _ = EVENTS.set(Mutex::new(events));
     paint::load_fonts();
     create_overlay();
+    create_notch();
     let class = register("OpenDiveTray", Some(tray_proc), WNDCLASS_STYLES(0));
     unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();

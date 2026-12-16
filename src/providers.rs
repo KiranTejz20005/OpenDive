@@ -146,6 +146,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 space: Space::by_model(&model),
                 model,
                 vendor,
+                reasoning_effort: cfg.reasoning_effort.clone(),
             })
         }
         // fake:script:PATH plays turns from a file, separated by lines of "---".
@@ -548,10 +549,19 @@ pub struct Compatible {
     pub key: Option<String>,
     pub base: String,
     pub space: Space,
+    /// From config. "" means not sent. OpenRouter never sends it.
+    pub reasoning_effort: String,
 }
 
 impl Compatible {
-    pub fn payload(model: &str, messages: &[Message], images: &[Frame], max_tokens: u32) -> Value {
+    pub fn payload(
+        vendor: &str,
+        model: &str,
+        messages: &[Message],
+        images: &[Frame],
+        max_tokens: u32,
+        reasoning_effort: &str,
+    ) -> Value {
         let mut out: Vec<Value> = messages
             .iter()
             .map(|m| json!({"role": m.role, "content": m.content}))
@@ -571,8 +581,19 @@ impl Compatible {
             }
             last["content"] = Value::Array(parts);
         }
-        json!({"model": model, "messages": out, "stream": true, "max_tokens": max_tokens, "temperature": 0.2,
-               "stream_options": {"include_usage": true}})
+        let mut body = json!({"model": model, "messages": out, "stream": true, "max_tokens": max_tokens, "temperature": 0.2,
+               "stream_options": {"include_usage": true}});
+        // OpenRouter uses this same chat body and must not receive the field.
+        let effort = reasoning_effort.trim();
+        if !effort.is_empty()
+            && matches!(
+                vendor,
+                "ollama" | "lmstudio" | "vllm" | "openai-compatible"
+            )
+        {
+            body["reasoning_effort"] = json!(effort);
+        }
+        body
     }
 }
 
@@ -605,7 +626,14 @@ impl Provider for Compatible {
         let mut r = post_json_stream(
             &format!("{}/chat/completions", self.base),
             &headers,
-            &Self::payload(&self.model, messages, images, max_tokens),
+            &Self::payload(
+                &self.vendor,
+                &self.model,
+                messages,
+                images,
+                max_tokens,
+                &self.reasoning_effort,
+            ),
         )
         .map_err(|e| plain_error(&self.vendor, &self.model, &e))?;
         clock.headers();
@@ -815,6 +843,7 @@ mod tests {
         .payload(&msgs, &f, 100);
         assert_eq!(o["input"][1]["content"][0]["text"], "ctx");
         assert_eq!(o["input"][1]["content"][1]["type"], "input_image");
+        assert!(o.get("reasoning_effort").is_none());
         let a = Anthropic {
             model: "m".into(),
             key: None,
@@ -824,6 +853,7 @@ mod tests {
         assert_eq!(a["system"], "sys");
         assert_eq!(a["messages"][0]["content"][0]["type"], "image");
         assert_eq!(a["messages"][0]["content"][1]["text"], "ctx");
+        assert!(a.get("reasoning_effort").is_none());
         let g = Gemini::payload(&msgs, &f, 100, Some(&json!({"thinkingLevel": "minimal"})));
         assert_eq!(g["systemInstruction"]["parts"][0]["text"], "sys");
         assert_eq!(g["contents"][0]["parts"][0]["inline_data"]["data"], "AQID");
@@ -831,9 +861,24 @@ mod tests {
             g["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "minimal"
         );
-        let c = Compatible::payload("m", &msgs, &f, 100);
+        assert!(g.get("reasoning_effort").is_none());
+        let c = Compatible::payload("ollama", "m", &msgs, &f, 100, "");
         assert_eq!(c["messages"][1]["content"][0]["type"], "image_url");
         assert_eq!(c["messages"][1]["content"][1]["text"], "ctx");
+        assert!(c.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn reasoning_effort_is_only_on_chat_completions() {
+        let msgs = [Message::user("hi")];
+        for vendor in ["ollama", "lmstudio", "vllm", "openai-compatible"] {
+            let p = Compatible::payload(vendor, "m", &msgs, &[], 20, "  low  ");
+            assert_eq!(p["reasoning_effort"], "low", "{vendor}");
+            let blank = Compatible::payload(vendor, "m", &msgs, &[], 20, "   ");
+            assert!(blank.get("reasoning_effort").is_none(), "{vendor}");
+        }
+        let router = Compatible::payload("openrouter", "m", &msgs, &[], 20, "low");
+        assert!(router.get("reasoning_effort").is_none());
     }
 
     #[test]

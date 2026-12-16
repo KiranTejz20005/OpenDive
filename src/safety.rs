@@ -6,9 +6,13 @@
 //! 2. Always-confirm rules: Shift+Delete (deletes without the Recycle Bin),
 //!    typed text with a line break (it presses Return mid-text).
 //! 3. A risk score from the decider for mutating commands, with a timeout;
-//!    the offline heuristic answers when the decider is slow or fails. The
-//!    question only asks about irreversible, high-risk steps: sending,
-//!    deleting, paying, credentials. A low score never overrides 1-2.
+//!    the offline heuristic answers when the decider is slow or fails. A
+//!    reply the decider calls malformed (`malformed:`) is not that kind of
+//!    failure: there is no score, and the gate asks. A text-only decider
+//!    cannot see a pixel target, so a usable score from it is never kept
+//!    below the offline check. The question only asks about irreversible,
+//!    high-risk steps: sending, deleting, paying, credentials. A low score
+//!    never overrides 1-2.
 //!
 //! With confirmations off every `confirm` becomes `allow`; deny rules stay.
 //! In dry run nothing is injected, so `confirm` is reported as "would ask".
@@ -385,6 +389,9 @@ impl SafetyGate {
         let t0 = Instant::now();
         let mut answer = None;
         let mut backend = String::new();
+        // Set only when a text-only decider returned a usable score. The
+        // offline check below is then a floor: max(offline, decided).
+        let mut decided: Option<f64> = None;
         if let Some(d) = &self.decider {
             let images: Vec<Frame> = frame.cloned().into_iter().collect();
             match decide_with_timeout(d, vec![q.clone()], text.clone(), images, self.timeout) {
@@ -392,22 +399,33 @@ impl SafetyGate {
                     // The decider answered. A missing or unusable score means
                     // it is broken, so there is no score and the gate asks;
                     // the offline check only stands in for a decider that
-                    // failed or ran out of time.
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    // failed or ran out of time. A text-only model that did
+                    // return a usable score still takes that check as a floor.
                     let first = a.into_iter().next();
                     let score = first
                         .as_ref()
                         .and_then(|a| usable_score(a.score, self.levels));
-                    let problem = match &first {
-                        None => "no risk answer".to_string(),
-                        Some(a) => format!("unusable risk score {:?}", a.score),
-                    };
-                    let backend = if score.is_some() {
-                        d.name()
-                    } else {
-                        format!("{} ({problem})", d.name())
-                    };
-                    return (score, ms, backend);
+                    if score.is_none() || !d.text_only() {
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let problem = match &first {
+                            None => "no risk answer".to_string(),
+                            Some(a) => format!("unusable risk score {:?}", a.score),
+                        };
+                        let backend = if score.is_some() {
+                            d.name()
+                        } else {
+                            format!("{} ({problem})", d.name())
+                        };
+                        return (score, ms, backend);
+                    }
+                    decided = score;
+                    backend = d.name();
+                }
+                Some(Err(e)) if e.starts_with("malformed:") => {
+                    // It answered, with nothing usable. Ask, and do not read
+                    // that reply as "no risk" or drop to the offline check.
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    return (None, ms, format!("{} (malformed reply)", d.name()));
                 }
                 Some(Err(_)) => backend = "local (decider failed)".into(),
                 None => backend = "local (decider timed out)".into(),
@@ -417,6 +435,8 @@ impl SafetyGate {
             // The heuristic cannot see the screen. With an element it knows what
             // is pressed (button "Send"), so the action alone decides; a pixel
             // click says nothing about its target, so the task decides.
+            // A text-only model cannot see a pixel target either, so when
+            // `decided` is set this check is a floor under that score.
             let t = if what.is_empty() { &text } else { &action };
             answer = LocalDecider
                 .decide(&[q], t, &[])
@@ -427,9 +447,11 @@ impl SafetyGate {
             }
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let score = answer.and_then(|a| usable_score(a.score, self.levels));
+        let mut score = answer.and_then(|a| usable_score(a.score, self.levels));
         if score.is_none() {
             backend.push_str(" (offline check gave no usable score)");
+        } else if let Some(decided) = decided {
+            score = score.map(|offline| offline.max(decided));
         }
         (score, ms, backend)
     }
@@ -833,6 +855,145 @@ mod tests {
             !g.check(&cmd("press delete"), None, "")
                 .reason
                 .starts_with("deletes")
+        );
+    }
+
+    /// (raw score on 0..levels-1, text_only)
+    struct FixedScore {
+        score: f64,
+        text_only: bool,
+    }
+
+    impl Decider for FixedScore {
+        fn name(&self) -> String {
+            "stub".into()
+        }
+        fn text_only(&self) -> bool {
+            self.text_only
+        }
+        fn decide(
+            &self,
+            questions: &[crate::decide::Question],
+            _: &str,
+            _: &[Frame],
+        ) -> Result<Vec<crate::decide::Answer>, String> {
+            Ok(questions
+                .iter()
+                .map(|q| crate::decide::Answer {
+                    name: q.name.clone(),
+                    probability: None,
+                    choice: None,
+                    score: Some(self.score),
+                    latency_ms: 0.0,
+                    backend: "stub".into(),
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn text_only_score_stays_above_the_offline_floor() {
+        // risk_level: "send" and "payment" are irreversible, so a pixel click
+        // in this task scores the top of 0..4 (1.0 after normalizing) and
+        // asks. "open the menu" scores 0 and is allowed.
+        let risky = "Task: send the payment";
+        let safe = "Task: open the menu";
+        let floor = SafetyGate::new(
+            Some(Arc::new(FixedScore {
+                score: 0.0,
+                text_only: true,
+            })),
+            0.6,
+            2.0,
+            false,
+            true,
+        );
+        let v = floor.assess(&cmd("click 10 10"), None, risky);
+        assert_eq!(v.action, Action::Confirm, "{}", v.reason);
+        assert!(v.risk.is_some_and(|r| r >= 0.6), "{:?}", v.risk);
+
+        let v = floor.assess(&cmd("click 10 10"), None, safe);
+        assert_eq!(v.action, Action::Allow, "{}", v.reason);
+
+        // The model can still sit above the offline check.
+        let raised = SafetyGate::new(
+            Some(Arc::new(FixedScore {
+                score: 4.0,
+                text_only: true,
+            })),
+            0.6,
+            2.0,
+            false,
+            true,
+        );
+        let v = raised.assess(&cmd("click 10 10"), None, safe);
+        assert_eq!(v.action, Action::Confirm, "{}", v.reason);
+        assert_eq!(v.backend, "stub");
+
+        // A decider that can see the screen is trusted when it says low.
+        let sighted = SafetyGate::new(
+            Some(Arc::new(FixedScore {
+                score: 0.0,
+                text_only: false,
+            })),
+            0.6,
+            2.0,
+            false,
+            true,
+        );
+        assert_eq!(
+            sighted.assess(&cmd("click 10 10"), None, risky).action,
+            Action::Allow
+        );
+    }
+
+    #[test]
+    fn a_malformed_decision_asks_without_the_offline_check() {
+        struct Malformed;
+        impl Decider for Malformed {
+            fn name(&self) -> String {
+                "nemotron:test".into()
+            }
+            fn decide(
+                &self,
+                _: &[crate::decide::Question],
+                _: &str,
+                _: &[Frame],
+            ) -> Result<Vec<crate::decide::Answer>, String> {
+                Err("malformed: Nemotron server sent no usable answers".into())
+            }
+        }
+        // Neutral task: the offline check alone would allow the click.
+        let g = SafetyGate::new(Some(Arc::new(Malformed)), 0.6, 2.0, false, true);
+        let v = g.assess(&cmd("click 10 10"), None, "Task: open the menu");
+        assert_eq!(v.action, Action::Confirm, "{}", v.reason);
+        assert!(v.risk.is_none(), "{:?}", v.risk);
+        assert!(v.reason.contains("no usable risk score"), "{}", v.reason);
+
+        struct Down;
+        impl Decider for Down {
+            fn name(&self) -> String {
+                "down".into()
+            }
+            fn decide(
+                &self,
+                _: &[crate::decide::Question],
+                _: &str,
+                _: &[Frame],
+            ) -> Result<Vec<crate::decide::Answer>, String> {
+                Err("network error: connection refused".into())
+            }
+        }
+        let g = SafetyGate::new(Some(Arc::new(Down)), 0.6, 2.0, false, true);
+        assert_eq!(
+            g.assess(&cmd("click 10 10"), None, "Task: open the menu")
+                .action,
+            Action::Allow
+        );
+        assert_eq!(
+            g.assess(&cmd("click 10 10"), None, "Task: send the payment")
+                .action,
+            Action::Confirm
         );
     }
 }

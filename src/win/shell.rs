@@ -1,5 +1,7 @@
 //! `open "App Name"`: bring a running app forward, open a known folder, or
-//! launch the app; Start search is the last resort.
+//! launch the app; Start search is the last resort. An http, https or mailto
+//! link opens with the registered handler. Every other scheme is refused, and
+//! so is a link that carries credentials in the host.
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Threading::{
@@ -184,6 +186,9 @@ fn execute(file: &str) -> bool {
 }
 
 /// How `open` got there; `NeedsSearch` means the caller should try Start search.
+///
+/// A refused link is reported as `Activated` and nothing is launched.
+/// `NeedsSearch` would type the text into the Start menu.
 #[derive(Debug, PartialEq)]
 pub enum Opened {
     Activated,
@@ -191,8 +196,79 @@ pub enum Opened {
     NeedsSearch,
 }
 
+/// What `open` should do with a name that might be a link.
+#[derive(Debug, PartialEq)]
+enum UrlTarget {
+    /// http, https or mailto, with no credentials in the host.
+    Launch,
+    /// Any other scheme, `mailto://`, or `user@host` / `user:pass@host`.
+    Refuse,
+    /// An app, folder or path. Not a URL.
+    Name,
+}
+
+fn url_scheme(name: &str) -> Option<&str> {
+    let b = name.as_bytes();
+    if b.first().is_none_or(|c| !c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'.' | b'-')) {
+        i += 1;
+    }
+    if i >= b.len() || b[i] != b':' {
+        return None;
+    }
+    // C:\Windows and C:/Windows are paths, not the scheme "c".
+    if i == 1 && b.get(i + 1).is_some_and(|c| *c == b'\\' || *c == b'/') {
+        return None;
+    }
+    Some(&name[..i])
+}
+
+fn authority_has_credentials(after_colon: &str) -> bool {
+    let Some(rest) = after_colon.strip_prefix("//") else {
+        return false;
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    auth.contains('@')
+}
+
+fn url_target(name: &str) -> UrlTarget {
+    let Some(scheme) = url_scheme(name) else {
+        return UrlTarget::Name;
+    };
+    let scheme_l = scheme.to_ascii_lowercase();
+    let after = &name[scheme.len() + 1..];
+    if scheme_l == "mailto" {
+        return if after.starts_with("//") || authority_has_credentials(after) {
+            UrlTarget::Refuse
+        } else {
+            UrlTarget::Launch
+        };
+    }
+    if (scheme_l == "http" || scheme_l == "https")
+        && after.starts_with("//")
+        && !authority_has_credentials(after)
+    {
+        return UrlTarget::Launch;
+    }
+    UrlTarget::Refuse
+}
+
 pub fn open(name: &str) -> Opened {
     let name = name.trim();
+    match url_target(name) {
+        UrlTarget::Launch => {
+            return if execute(name) {
+                Opened::Launched
+            } else {
+                Opened::NeedsSearch
+            };
+        }
+        UrlTarget::Refuse => return Opened::Activated,
+        UrlTarget::Name => {}
+    }
     if let Some(path) = known_folder(name) {
         return if execute(&path) {
             Opened::Launched
@@ -219,4 +295,52 @@ pub fn open(name: &str) -> Opened {
 
 pub fn open_path(path: &str) -> bool {
     execute(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_launch_and_other_schemes_do_not() {
+        assert_eq!(url_target("https://example.org"), UrlTarget::Launch);
+        assert_eq!(url_target("HTTP://example.org/a"), UrlTarget::Launch);
+        assert_eq!(url_target("http://example.org:8080/a"), UrlTarget::Launch);
+        assert_eq!(url_target("mailto:a@example.org"), UrlTarget::Launch);
+        assert_eq!(
+            url_target("mailto:a@example.org?subject=Hi&body=There"),
+            UrlTarget::Launch
+        );
+        assert_eq!(url_target("Notepad"), UrlTarget::Name);
+        assert_eq!(url_target("Downloads"), UrlTarget::Name);
+        assert_eq!(url_target(r"C:\Users\Public"), UrlTarget::Name);
+        assert_eq!(url_target("Notes.exe"), UrlTarget::Name);
+        for name in [
+            "file:///C:/Windows/notepad.exe",
+            "FILE:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "custom:abc",
+            "https://user:secret@example.org",
+            "http://user@example.org",
+            "mailto://other@example.org",
+            "http:example.org",
+        ] {
+            assert_eq!(url_target(name), UrlTarget::Refuse, "{name}");
+        }
+    }
+
+    #[test]
+    fn open_does_not_launch_or_search_refused_links() {
+        // Activated, not NeedsSearch: the caller must not type these into Start.
+        for name in [
+            "file:///C:/Windows/notepad.exe",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "https://user:secret@example.org",
+            "  javascript:alert(1)  ",
+        ] {
+            assert_eq!(open(name), Opened::Activated, "{name}");
+        }
+    }
 }

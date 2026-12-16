@@ -60,16 +60,29 @@ pub enum VadEvent {
 }
 
 /// Energy VAD with an adaptive noise floor and hangover.
+///
+/// Silence for `hangover_ms` ends the utterance. So does a steady sound that
+/// stays at least `noise_escape_db` under the loudest chunk of this utterance
+/// and within `noise_steady_db` of one level for `noise_escape_ms`. Speech
+/// rises and falls by more than that, so it is not taken for that noise.
+/// `noise_escape_ms` of 0 turns the escape off.
 pub struct EnergyVad {
     pub rate: u32,
     pub margin_db: f64,
     pub min_db: f64,
     pub start_ms: u32,
     pub hangover_ms: u32,
+    pub noise_escape_ms: u32,
+    pub noise_escape_db: f64,
+    pub noise_steady_db: f64,
     pub max_utterance_s: f64,
     pub noise_db: f64,
     voiced: u64,
     silent: u64,
+    steady_samples: u64,
+    steady_lo: f64,
+    steady_hi: f64,
+    peak_db: f64,
     active: bool,
     buf: Vec<i16>,
     pre: Vec<Vec<i16>>,
@@ -83,10 +96,17 @@ impl EnergyVad {
             min_db: -45.0,
             start_ms: 90,
             hangover_ms,
+            noise_escape_ms: 750,
+            noise_escape_db: 10.0,
+            noise_steady_db: 6.0,
             max_utterance_s: 20.0,
             noise_db: -60.0,
             voiced: 0,
             silent: 0,
+            steady_samples: 0,
+            steady_lo: 0.0,
+            steady_hi: 0.0,
+            peak_db: -120.0,
             active: false,
             buf: Vec::new(),
             pre: Vec::new(),
@@ -111,25 +131,64 @@ impl EnergyVad {
                 self.pre.remove(0);
             }
             self.voiced = if voiced { self.voiced + n } else { 0 };
+            self.peak_db = if voiced { self.peak_db.max(db) } else { -120.0 };
             if self.voiced * 1000 >= self.start_ms as u64 * self.rate as u64 {
                 self.active = true;
                 self.silent = 0;
+                self.steady_samples = 0;
                 self.buf = self.pre.concat();
                 out.push(VadEvent::Start);
             }
             return out;
         }
         self.buf.extend_from_slice(pcm);
+        if voiced {
+            self.peak_db = self.peak_db.max(db);
+        }
         self.silent = if voiced { 0 } else { self.silent + n };
+        self.steady(db, voiced, n);
+        let escaped = self.noise_escape_ms > 0
+            && self.steady_samples * 1000 >= self.noise_escape_ms as u64 * self.rate as u64;
+        if escaped {
+            // That steady sound is the room now: the next request has to rise
+            // above it, and the noise alone opens nothing.
+            self.noise_db = self.noise_db.max(self.steady_hi);
+        }
         if self.silent * 1000 >= self.hangover_ms as u64 * self.rate as u64
+            || escaped
             || self.buf.len() as f64 / self.rate as f64 >= self.max_utterance_s
         {
             out.push(VadEvent::End(std::mem::take(&mut self.buf)));
             self.active = false;
             self.voiced = 0;
+            self.peak_db = -120.0;
             self.pre.clear();
         }
         out
+    }
+
+    /// Track a run of quiet, steady sound. Silence neither extends nor breaks
+    /// it: the hangover handles silence. Counts samples, like the rest of `feed`.
+    fn steady(&mut self, db: f64, voiced: bool, samples: u64) {
+        if !voiced {
+            return;
+        }
+        if db > self.peak_db - self.noise_escape_db {
+            self.steady_samples = 0; // still up with the speech: not noise
+            return;
+        }
+        let lo = self.steady_lo.min(db);
+        let hi = self.steady_hi.max(db);
+        if self.steady_samples > 0 && hi - lo <= self.noise_steady_db {
+            self.steady_lo = lo;
+            self.steady_hi = hi;
+            self.steady_samples += samples;
+        } else {
+            // The first quiet chunk, or the level moved: a new run starts here.
+            self.steady_lo = db;
+            self.steady_hi = db;
+            self.steady_samples = samples;
+        }
     }
 }
 
@@ -855,6 +914,88 @@ mod tests {
             Some(VadEvent::End(pcm)) => assert!(pcm.len() >= 30 * 320),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Alternating PCM16 at a fixed amplitude. RMS equals `level`.
+    fn pcm16(level: i16, n: usize) -> Vec<i16> {
+        (0..n)
+            .map(|i| if i % 2 == 0 { level } else { -level })
+            .collect()
+    }
+
+    #[test]
+    fn steady_hum_ends_without_silence() {
+        // Hangover is long and no silence is fed, so only the escape can close.
+        let mut v = EnergyVad::new(2_000);
+        let loud = pcm16(8_000, 160);
+        let hum = pcm16(1_600, 160); // about 14 dB under the burst, one level
+        let mut events = Vec::new();
+        for _ in 0..20 {
+            events.extend(v.feed(&loud));
+        }
+        assert_eq!(events.first(), Some(&VadEvent::Start));
+        for _ in 0..74 {
+            events.extend(v.feed(&hum));
+        }
+        assert_eq!(events.last(), Some(&VadEvent::Start));
+        events.extend(v.feed(&hum)); // 75 * 160 samples = 750 ms
+        match events.last() {
+            Some(VadEvent::End(pcm)) => {
+                assert_eq!(pcm.iter().filter(|s| s.abs() == 8_000).count(), 20 * 160);
+                assert_eq!(pcm.iter().filter(|s| s.abs() == 1_600).count(), 75 * 160);
+            }
+            _ => panic!("steady hum should end the utterance"),
+        }
+        assert!(!v.active());
+    }
+
+    #[test]
+    fn varying_speech_does_not_trip_the_escape() {
+        let mut v = EnergyVad::new(500);
+        let loud = pcm16(8_000, 160);
+        let soft = pcm16(1_600, 160);
+        let softer = pcm16(400, 160); // more than 6 dB under `soft`
+        let quiet = pcm16(10, 160);
+        let mut events = Vec::new();
+        for _ in 0..20 {
+            events.extend(v.feed(&loud));
+        }
+        assert_eq!(events.first(), Some(&VadEvent::Start));
+        // Longer than the 750 ms escape, rising and falling like syllables.
+        for _ in 0..80 {
+            events.extend(v.feed(&soft));
+            events.extend(v.feed(&softer));
+        }
+        assert_eq!(events.last(), Some(&VadEvent::Start));
+        assert!(v.active());
+        for _ in 0..49 {
+            events.extend(v.feed(&quiet));
+        }
+        assert!(v.active());
+        events.extend(v.feed(&quiet)); // 50 * 160 samples = 500 ms of silence
+        match events.last() {
+            Some(VadEvent::End(_)) => {}
+            _ => panic!("silence hangover should end the utterance"),
+        }
+        assert!(!v.active());
+    }
+
+    #[test]
+    fn noise_escape_off_holds_the_hum() {
+        let mut v = EnergyVad::new(2_000);
+        v.noise_escape_ms = 0;
+        let loud = pcm16(8_000, 160);
+        let hum = pcm16(1_600, 160);
+        let mut events = Vec::new();
+        for _ in 0..20 {
+            events.extend(v.feed(&loud));
+        }
+        for _ in 0..100 {
+            events.extend(v.feed(&hum));
+        }
+        assert_eq!(events.first(), Some(&VadEvent::Start));
+        assert_eq!(events.last(), Some(&VadEvent::Start));
+        assert!(v.active());
     }
 
     #[test]

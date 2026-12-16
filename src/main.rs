@@ -207,10 +207,39 @@ fn doctor(cfg: &Config) -> i32 {
         );
     }
     match get_provider(&cfg.provider, cfg) {
-        Ok(p) => println!("Provider ready: {}", p.name()),
+        Ok(p) => {
+            println!("Provider ready: {}", p.name());
+            // The doctor command pings. Unit tests compile this file with
+            // cfg(test) and must not open a socket.
+            #[cfg(not(test))]
+            model_ping(p.as_ref());
+        }
         Err(e) => println!("Provider problem: {e}"),
     }
     0
+}
+
+/// One short reply from the configured text model. Failures are redacted.
+#[cfg(not(test))]
+fn model_ping(p: &dyn opendive::providers::Provider) {
+    use opendive::config::redact;
+    use opendive::providers::{Message, Provider};
+    match p.complete(
+        &[Message::user("Reply with the single word: ok")],
+        &[],
+        20,
+    ) {
+        Ok(text) => {
+            let reply = text.trim();
+            if reply.is_empty() {
+                println!("Model ping: FAIL no text returned within the 20-token ping limit");
+            } else {
+                let shown: String = redact(reply).chars().take(20).collect();
+                println!("Model ping: ok {shown}");
+            }
+        }
+        Err(e) => println!("Model ping: FAIL {}", redact(&e)),
+    }
 }
 
 fn key(args: &[String]) -> i32 {

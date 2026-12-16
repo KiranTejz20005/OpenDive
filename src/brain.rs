@@ -26,6 +26,7 @@ use crate::image::Frame;
 use crate::instant;
 use crate::prompt::{Context, build_context, system_prompt};
 use crate::providers::{Message, Provider, coordinate_space};
+use crate::routines::Recording;
 use crate::safety::{Action, SafetyGate};
 use crate::tasks::TaskStore;
 
@@ -168,6 +169,24 @@ pub struct Agent<'a> {
     pub history: Vec<String>,
     last_scroll: Option<(f64, i64, i64)>,
     born: Instant,
+    /// Steps accepted for this task. None outside `run`.
+    recording: Option<Recording>,
+    /// Last successful mutating command, cleared by settle.
+    last_mutation: Option<LastMutation>,
+}
+
+/// A command settle may have to report as unchanged.
+struct LastMutation {
+    line: String,
+    kind: MutationKind,
+}
+
+enum MutationKind {
+    /// `press` whose keys include return.
+    Return,
+    /// click, double, or an element press.
+    Click,
+    Other,
 }
 
 /// Per-turn state.
@@ -238,6 +257,8 @@ impl<'a> Agent<'a> {
             history: Vec::new(),
             last_scroll: None,
             born: Instant::now(),
+            recording: None,
+            last_mutation: None,
         }
     }
 
@@ -262,6 +283,9 @@ impl<'a> Agent<'a> {
 
     /// Run one request. Held keys and buttons are released however it ends.
     pub fn run(&mut self, task: &str) -> RunResult {
+        let target = self.computer.front_app().unwrap_or_default();
+        self.recording = Some(Recording::new(task, &target));
+        self.last_mutation = None;
         let mut r = self.run_inner(task);
         let released = self.computer.release_all();
         if !released.is_empty() {
@@ -270,6 +294,12 @@ impl<'a> Agent<'a> {
         }
         if r.status == "stopped" && r.summary.is_empty() {
             r.summary = "stopped".into();
+        }
+        if let Some(rec) = self.recording.take()
+            && let Some(routine) = rec.candidate(&r.status)
+            && let Ok(value) = serde_json::to_value(&routine)
+        {
+            self.log.log("routine", value);
         }
         self.log.log("run_done", json!({"status": r.status, "summary": r.summary, "turns": r.turns, "commands": r.commands, "error": r.error}));
         r
@@ -423,7 +453,7 @@ impl<'a> Agent<'a> {
         // identical reply is held and not run.
         let mut previous: Vec<(&'static str, String)> = Vec::new();
         let mut guard: Vec<(&'static str, String)> = Vec::new();
-        while turn_no < self.cfg.max_turns {
+        while turn_no < self.cfg.turn_limit() {
             if self.signals.stopped() {
                 result.status = "stopped".into();
                 break;
@@ -475,7 +505,7 @@ impl<'a> Agent<'a> {
             let ctx = Context {
                 task,
                 turn: turn_no,
-                max_turns: self.cfg.max_turns,
+                max_turns: self.cfg.turn_limit(),
                 held: held.join(" "),
                 confirmed: &confirmed,
                 feedback: &feedback,
@@ -637,14 +667,35 @@ impl<'a> Agent<'a> {
                 break;
             }
             if let Some(summary) = turn.done.clone() {
-                if self.cfg.verify_done
+                let verify = self.cfg.verify_done
                     && !self.dry()
-                    && self.decider.as_ref().is_some_and(|d| d.name() != "local")
-                {
-                    self.settle();
+                    && self.decider.as_ref().is_some_and(|d| d.name() != "local");
+                let acted = self.last_mutation.is_some();
+                if (verify || acted) && self.settle(&mut feedback) {
+                    self.ui
+                        .print("done refused: the last action changed nothing on screen");
+                    self.log.log(
+                        "done_check",
+                        json!({"ok": false, "reason": "no visible change after the last action"}),
+                    );
+                    feedback.push(
+                        "You wrote done, but your last action changed nothing on screen, so it did not take effect. If the task was already complete before it, reply with done alone; otherwise try another way.".into(),
+                    );
+                    if turn_no < self.cfg.turn_limit() {
+                        continue;
+                    }
+                    result.status = "unverified".into();
+                    result.summary = summary;
+                    result.error = Some(
+                        "model said done but its last action changed nothing on screen (no turns left)"
+                            .into(),
+                    );
+                    break;
+                }
+                if verify {
                     if let Some(p) = self.verify(task, &summary) {
                         self.ui.print(&format!("step_done p={p:.2}"));
-                        if p < 0.5 && turn_no < self.cfg.max_turns {
+                        if p < 0.5 && turn_no < self.cfg.turn_limit() {
                             feedback.push(format!("Verifier thinks the task is not done yet (p={p:.2}). Check the screen and continue."));
                             continue;
                         }
@@ -660,7 +711,7 @@ impl<'a> Agent<'a> {
                 break;
             }
             if turn.mutated && !self.dry() {
-                self.settle();
+                self.settle(&mut feedback);
             }
         }
         result.turns = turn_no;
@@ -689,10 +740,81 @@ impl<'a> Agent<'a> {
         }
     }
 
-    /// Let the screen react before the next screenshot.
-    fn settle(&mut self) {
-        self.computer.wait_change(Duration::from_millis(1500));
+    /// Let the screen react before the next screenshot. True when a click,
+    /// double, element press, or Return changed nothing visible. Dry run
+    /// never reports that: the screen is not supposed to change.
+    fn settle(&mut self, feedback: &mut Vec<String>) -> bool {
+        if self.dry() {
+            self.last_mutation = None;
+            return false;
+        }
+        let changed = self.computer.wait_change(Duration::from_millis(1500));
         std::thread::sleep(Duration::from_millis(120));
+        let Some(last) = self.last_mutation.take() else {
+            return false;
+        };
+        if changed {
+            return false;
+        }
+        let note = match last.kind {
+            MutationKind::Return => format!(
+                "No visible screen change after {}. In web browsers or background mode, Return may not submit the form: try clicking the Search or Submit button or focusing the field first.",
+                last.line
+            ),
+            MutationKind::Click => format!(
+                "No visible screen change after {}. Verify the target position or try a different control.",
+                last.line
+            ),
+            MutationKind::Other => return false,
+        };
+        feedback.push(note);
+        true
+    }
+
+    fn remember_mutation(&mut self, cmd: &Command, line: &str) {
+        let kind = match &cmd.verb {
+            Verb::Press { keys } if keys.iter().any(|k| k == "return") => MutationKind::Return,
+            Verb::Click { .. } | Verb::Double { .. } | Verb::ElPress { .. } => MutationKind::Click,
+            _ => MutationKind::Other,
+        };
+        self.last_mutation = Some(LastMutation {
+            line: line.to_string(),
+            kind,
+        });
+    }
+
+    /// Record a command the gate and the mode rules let through.
+    fn note_routine(&mut self, cmd: &Command) {
+        let Some(rec) = self.recording.as_mut() else {
+            return;
+        };
+        if !cmd.verb.mutating() {
+            return;
+        }
+        let typed = cmd.verb.text().map(str::to_string);
+        // A disabled control is passed as role "disabled" so the recording
+        // stops being eligible. Anything else without a name becomes a plan.
+        let (role, label) = match cmd.verb.element() {
+            Some(el) if !el.enabled => {
+                let name = el.name();
+                (
+                    Some("disabled".to_string()),
+                    (!name.is_empty()).then_some(name),
+                )
+            }
+            Some(el) => {
+                let name = el.name();
+                (Some(el.role.clone()), (!name.is_empty()).then_some(name))
+            }
+            None => (None, None),
+        };
+        let verb = match cmd.verb.name() {
+            "el_press" => "press",
+            "el_type" => "type",
+            "el_focus" => "focus",
+            other => other,
+        };
+        rec.acknowledge(verb, role.as_deref(), label.as_deref(), typed.as_deref());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -884,6 +1006,7 @@ impl<'a> Agent<'a> {
                 turn.mutated |= cmd.verb.mutating();
             }
             confirmed.push(written);
+            self.note_routine(&cmd);
             return;
         }
         if let Verb::Wait { ms } = cmd.verb {
@@ -898,11 +1021,15 @@ impl<'a> Agent<'a> {
         self.computer.show(&cmd, frame, table, false);
         match self.computer.execute(&cmd, frame, table) {
             Ok(()) => {
-                turn.mutated |= cmd.verb.mutating();
+                if cmd.verb.mutating() {
+                    turn.mutated = true;
+                    self.remember_mutation(&cmd, &written);
+                }
                 if holds_modifier(&cmd) || matches!(cmd.verb, Verb::Hold(HoldKey::Mouse(_))) {
                     // tracked by the gate
                 }
                 confirmed.push(written);
+                self.note_routine(&cmd);
                 if let Verb::Open { .. } = cmd.verb {
                     // Opening an app changes the screen a lot: replan from it
                     // (the computer waits for the new window to come up).

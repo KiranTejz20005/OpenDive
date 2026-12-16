@@ -11,6 +11,7 @@ use std::time::Duration;
 use super::audio::Mic;
 use super::computer::WinComputer;
 use super::hook::{self, AGENT_ACTIVE, HookEvent};
+use super::settings::{self, SettingsEvent, SettingsTab};
 use super::shell;
 use super::tts::Voice;
 use super::ui::{self, MenuState, TrayCmd};
@@ -20,6 +21,7 @@ use crate::config::{Config, Mode, data_dir};
 use crate::decide::get_decider;
 use crate::live::run_live;
 use crate::providers::get_provider;
+use crate::theme;
 
 enum Event {
     Tray(TrayCmd),
@@ -28,13 +30,21 @@ enum Event {
     Done(RunResult),
     LiveEnded,
     KeySaved(String),
+    ConfigSaved,
 }
 
-/// Status on the overlay, replies spoken, confirmations in a Yes/No box.
+/// When the current run started, and whether its first real action was timed.
+struct RunClock {
+    started: Option<std::time::Instant>,
+    noted: bool,
+}
+
+/// Status on the notch, replies spoken, confirmations in a Yes/No box.
 pub struct AppUi {
     voice: Voice,
     speak: std::sync::atomic::AtomicBool,
     log: std::sync::Mutex<Option<std::fs::File>>,
+    clock: std::sync::Mutex<RunClock>,
 }
 
 impl AppUi {
@@ -50,12 +60,48 @@ impl AppUi {
             voice: Voice::start(),
             speak: speak.into(),
             log: std::sync::Mutex::new(log),
+            clock: std::sync::Mutex::new(RunClock {
+                started: None,
+                noted: false,
+            }),
         }
+    }
+
+    /// A new request: drop the previous "first action" caption and start the clock.
+    fn begin_run(&self) {
+        if let Ok(mut c) = self.clock.lock() {
+            c.started = Some(std::time::Instant::now());
+            c.noted = false;
+        }
+        ui::set_notch_first_action(None);
+    }
+
+    /// The first indented action or `instant:` line of this run, ignoring
+    /// refusals and failures, stamps how long the run took to act.
+    fn note_first_action(&self, line: &str) {
+        if !theme::is_action_line(line) {
+            return;
+        }
+        let ms = {
+            let Ok(mut c) = self.clock.lock() else {
+                return;
+            };
+            if c.noted {
+                return;
+            }
+            let Some(t0) = c.started else {
+                return;
+            };
+            c.noted = true;
+            t0.elapsed().as_millis()
+        };
+        ui::set_notch_first_action(Some(&theme::first_action_label(ms)));
     }
 }
 
 impl Ui for AppUi {
     fn print(&self, line: &str) {
+        self.note_first_action(line);
         ui::overlay_status(line);
         if let Ok(mut g) = self.log.lock()
             && let Some(f) = g.as_mut()
@@ -100,6 +146,7 @@ impl App {
         if let Err(e) = self.cfg.save() {
             self.ui.print(&format!("Could not save settings: {e}"));
         }
+        ui::set_notch_provider(&self.cfg.provider);
         self.menu();
     }
 
@@ -123,6 +170,7 @@ impl App {
             );
         }
         self.busy = true;
+        self.ui.begin_run();
         ui::overlay_working(true);
         self.signals.reset();
         let cfg = self.cfg.clone();
@@ -244,11 +292,35 @@ impl App {
         self.menu();
     }
 
-    fn set_key(&self) {
+    fn open_settings_window(&self, tab: SettingsTab) {
         let events = self.events.clone();
-        super::settings::open_settings(Box::new(move |vendor: &str| {
-            let _ = events.send(Event::KeySaved(vendor.to_string()));
-        }));
+        settings::open_settings(
+            tab,
+            Box::new(move |ev: SettingsEvent| match ev {
+                SettingsEvent::KeySaved(vendor) => {
+                    let _ = events.send(Event::KeySaved(vendor));
+                }
+                SettingsEvent::ConfigSaved => {
+                    let _ = events.send(Event::ConfigSaved);
+                }
+                SettingsEvent::OpenConfig => {
+                    let p = Config::path();
+                    if !p.exists() {
+                        let _ = Config::default().save();
+                    }
+                    shell::open_path(&p.to_string_lossy());
+                }
+                SettingsEvent::OpenLogs => {
+                    let d = data_dir().join("runs");
+                    let _ = std::fs::create_dir_all(&d);
+                    shell::open_path(&d.to_string_lossy());
+                }
+            }),
+        );
+    }
+
+    fn set_key(&self) {
+        self.open_settings_window(SettingsTab::ApiKeys);
     }
 
     /// After a key is saved, move the planner and speech to text onto a
@@ -270,8 +342,7 @@ impl App {
         ui::info(
             "Welcome to OpenDive",
             "OpenDive lives in the tray (bottom right).\n\n\
-             Hold Ctrl+Space and say what you want, or click the tray icon to type it.\n\
-             Press Esc twice to stop at any time.\n\n\
+             The notch at the top is how you type or talk. Ctrl+Space still talks. Esc twice stops.\n\n\
              It starts in Dry run: it shows on screen what it would do and never clicks or types.\n\
              Switch to Drive in the tray menu when you're ready.\n\n\
              Screenshots of your screen and your request go to the model service you choose.",
@@ -332,6 +403,7 @@ pub fn run(mut cfg: Config) -> i32 {
     };
     app.menu();
     std::thread::spawn(move || {
+        ui::set_notch_provider(&app.cfg.provider);
         std::thread::sleep(Duration::from_millis(300));
         app.onboard();
         if !picked.is_empty() {
@@ -374,13 +446,21 @@ pub fn run(mut cfg: Config) -> i32 {
                         app.ui.print("Stopping…");
                     }
                 }
-                Event::Tray(TrayCmd::Ask) => {
-                    let events = app.events.clone();
-                    std::thread::spawn(move || {
-                        if let Some(t) = ui::input_box("Ask OpenDive", "What should I do?", false) {
-                            let _ = events.send(Event::Request(t));
-                        }
-                    });
+                Event::Tray(TrayCmd::FocusNotch) => ui::focus_notch(),
+                Event::Tray(TrayCmd::Submit(text)) => {
+                    app.ui.print(&format!("“{text}”"));
+                    app.request(text);
+                }
+                Event::Tray(TrayCmd::ToggleTalk) => {
+                    if app.mic.is_some() {
+                        app.talk_up();
+                    } else {
+                        app.talk_down();
+                    }
+                }
+                Event::Tray(TrayCmd::SetProvider(spec)) => {
+                    app.cfg.provider = spec;
+                    app.save();
                 }
                 Event::Tray(TrayCmd::Mode(m)) => {
                     if m == Mode::Drive
@@ -413,11 +493,14 @@ pub fn run(mut cfg: Config) -> i32 {
                 }
                 Event::Tray(TrayCmd::SetKey) => app.set_key(),
                 Event::KeySaved(v) => app.key_saved(&v),
+                Event::ConfigSaved => {
+                    app.cfg = Config::load();
+                    app.ui.speak.store(app.cfg.speak, Ordering::SeqCst);
+                    ui::set_notch_provider(&app.cfg.provider);
+                    app.menu();
+                }
                 Event::Tray(TrayCmd::OpenSettings) => {
-                    if !Config::path().exists() {
-                        app.save();
-                    }
-                    shell::open_path(&Config::path().to_string_lossy());
+                    app.open_settings_window(SettingsTab::General);
                 }
                 Event::Tray(TrayCmd::OpenLogs) => {
                     let d = data_dir().join("runs");

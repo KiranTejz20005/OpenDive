@@ -72,8 +72,26 @@ pub fn palette(dark: bool) -> &'static Palette {
     if dark { &DARK } else { &LIGHT }
 }
 
-/// The colour the overlay keys out as transparent. No palette colour may equal it.
+/// The colour the overlay keys out as transparent. No palette colour may equal it,
+/// and neither may a notch colour: the notch is keyed the same way.
 pub const COLOR_KEY: Rgb = Rgb(0xff, 0x00, 0xff);
+
+/// Notch fill, text, placeholder and the spark. All distinct from [`COLOR_KEY`].
+pub const NOTCH_FILL: Rgb = Rgb(0x2c, 0x2c, 0x2e);
+pub const NOTCH_TEXT: Rgb = Rgb(0xff, 0xff, 0xff);
+pub const NOTCH_PLACEHOLDER: Rgb = Rgb(0x8e, 0x8e, 0x93);
+pub const NOTCH_ORANGE: Rgb = Rgb(0xff, 0x6b, 0x1a);
+
+/// Command bar, listening pill, resting spark and the compact status pill,
+/// in device-independent pixels.
+pub const NOTCH_BAR_W: i32 = 460;
+pub const NOTCH_BAR_H: i32 = 36;
+pub const NOTCH_LISTEN_W: i32 = 132;
+pub const NOTCH_LISTEN_H: i32 = 32;
+pub const NOTCH_REST_W: i32 = 44;
+pub const NOTCH_REST_H: i32 = 28;
+pub const NOTCH_WORK_H: i32 = 32;
+pub const NOTCH_WORK_MAX_W: i32 = 280;
 
 /// `v` device-independent pixels at `dpi` (96 = 100%), rounded.
 pub fn scale(v: i32, dpi: u32) -> i32 {
@@ -82,7 +100,7 @@ pub fn scale(v: i32, dpi: u32) -> i32 {
     (if n >= 0 { (n + 48) / 96 } else { (n - 48) / 96 }) as i32
 }
 
-/// What OpenDive is doing, shown as the dot on the status pill.
+/// What OpenDive is doing. Listening wins over working.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Activity {
     #[default]
@@ -103,7 +121,7 @@ impl Activity {
     }
 }
 
-/// The text on the status pill, or None to hide it.
+/// The notch's status line, or None when there is nothing to show.
 pub fn status_line(status: &str, activity: Activity) -> Option<String> {
     if !status.is_empty() {
         return Some(status.to_string());
@@ -119,6 +137,81 @@ pub fn status_line(status: &str, activity: Activity) -> Option<String> {
 /// time, within 6 to 20 seconds.
 pub fn status_hold_ms(text: &str) -> u32 {
     (6000 + 60 * text.chars().count() as u32).min(20_000)
+}
+
+/// Which pill the notch draws. An open command bar wins, so a click or the
+/// tray can always reveal it; otherwise listening, then a running or idle
+/// status, then the resting spark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotchMode {
+    Rest,
+    Bar,
+    Listen,
+    Work,
+}
+
+pub fn notch_mode(expanded: bool, listening: bool, working: bool, has_status: bool) -> NotchMode {
+    if expanded {
+        NotchMode::Bar
+    } else if listening {
+        NotchMode::Listen
+    } else if working || has_status {
+        NotchMode::Work
+    } else {
+        NotchMode::Rest
+    }
+}
+
+/// Short model name for the notch, from a `vendor:model` spec.
+///
+/// Drops the vendor and any `org/` prefix, splits on everything that is not
+/// a letter or digit, skips tokens with no letter, and keeps two words,
+/// capitalized. `openrouter:deepseek/deepseek-flash` is "Deepseek Flash".
+pub fn model_label(spec: &str) -> String {
+    let model = spec
+        .split_once(':')
+        .map(|(_, m)| m)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(spec);
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let mut words = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.chars().any(|c| c.is_ascii_alphabetic()));
+    let Some(first) = words.next() else {
+        return "Model".into();
+    };
+    match words.next() {
+        Some(second) => format!("{} {}", capitalize(first), capitalize(second)),
+        None => capitalize(first),
+    }
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// The caption under the notch once a run has acted.
+/// Under a second: "first action 340ms". Otherwise one decimal: "first action 1.1s".
+pub fn first_action_label(ms: u128) -> String {
+    if ms < 1000 {
+        format!("first action {ms}ms")
+    } else {
+        format!("first action {:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+/// A line that counts as the run's first real action: an indented command
+/// (`  ...`) or an `instant:` line. Refusals and failures do not count.
+pub fn is_action_line(line: &str) -> bool {
+    if !(line.starts_with("  ") || line.starts_with("instant:")) {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    !lower.contains("refused") && !lower.contains("failed")
 }
 
 /// At most `max` characters, with an ellipsis when cut.
@@ -248,6 +341,74 @@ mod tests {
         assert_eq!(clip("hello", 5), "hello");
         assert_eq!(clip("hello!", 5), "hello…");
         assert_eq!(clip("héllo wörld", 3), "hél…");
+    }
+
+    #[test]
+    fn notch_colors_miss_the_color_key() {
+        for c in [NOTCH_FILL, NOTCH_TEXT, NOTCH_PLACEHOLDER, NOTCH_ORANGE] {
+            assert_ne!(c, COLOR_KEY);
+        }
+        assert_eq!(NOTCH_FILL, Rgb(0x2c, 0x2c, 0x2e));
+        assert_eq!(NOTCH_ORANGE, Rgb(0xff, 0x6b, 0x1a));
+        assert_eq!(NOTCH_PLACEHOLDER, Rgb(0x8e, 0x8e, 0x93));
+    }
+
+    #[test]
+    fn notch_sizes_match_the_pills() {
+        assert_eq!((NOTCH_BAR_W, NOTCH_BAR_H), (460, 36));
+        assert_eq!((NOTCH_LISTEN_W, NOTCH_LISTEN_H), (132, 32));
+        assert_eq!((NOTCH_REST_W, NOTCH_REST_H), (44, 28));
+        assert_eq!(NOTCH_WORK_H, 32);
+        assert!(NOTCH_WORK_MAX_W < NOTCH_BAR_W);
+    }
+
+    #[test]
+    fn notch_mode_priority() {
+        assert_eq!(notch_mode(true, true, true, true), NotchMode::Bar);
+        assert_eq!(notch_mode(false, true, true, true), NotchMode::Listen);
+        assert_eq!(notch_mode(false, false, true, false), NotchMode::Work);
+        assert_eq!(notch_mode(false, false, false, true), NotchMode::Work);
+        assert_eq!(notch_mode(false, false, false, false), NotchMode::Rest);
+    }
+
+    #[test]
+    fn model_label_skips_vendor_org_and_numbers() {
+        assert_eq!(
+            model_label("openrouter:deepseek/deepseek-flash"),
+            "Deepseek Flash"
+        );
+        assert_eq!(
+            model_label("openrouter:google/gemini-3.1-flash-lite"),
+            "Gemini Flash"
+        );
+        assert_eq!(model_label("anthropic:claude-haiku-5-5"), "Claude Haiku");
+        assert_eq!(model_label("openai:gpt-6-luna"), "Gpt Luna");
+        assert_eq!(model_label("fake:demo"), "Demo");
+        assert_eq!(model_label("ollama:qwen3-vl:8b"), "Qwen3 Vl");
+        assert_eq!(model_label(""), "Model");
+    }
+
+    #[test]
+    fn first_action_label_picks_a_unit() {
+        assert_eq!(first_action_label(0), "first action 0ms");
+        assert_eq!(first_action_label(340), "first action 340ms");
+        assert_eq!(first_action_label(999), "first action 999ms");
+        assert_eq!(first_action_label(1000), "first action 1.0s");
+        assert_eq!(first_action_label(1100), "first action 1.1s");
+        assert_eq!(first_action_label(12_400), "first action 12.4s");
+    }
+
+    #[test]
+    fn action_lines_ignore_refusals_and_failures() {
+        assert!(is_action_line("  click the button"));
+        assert!(is_action_line("  [dry run] click the button"));
+        assert!(is_action_line("instant: click | type"));
+        assert!(!is_action_line("  REFUSED click: guide mode"));
+        assert!(!is_action_line("  failed click: no window"));
+        assert!(!is_action_line("instant: REFUSED click"));
+        assert!(!is_action_line("Stopping…"));
+        assert!(!is_action_line("step_done p=0.20"));
+        assert!(!is_action_line(" click"));
     }
 
     #[test]

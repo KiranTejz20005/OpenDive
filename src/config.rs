@@ -68,9 +68,18 @@ pub struct Config {
     pub change_threshold: f64,
     pub heartbeat_s: f64,
 
+    /// 0 means the mode default from [`Self::turn_limit`] (10 in Drive, 6
+    /// otherwise). Any other value is the turn limit in every mode.
+    /// A number that does not fit is rejected; 0 is valid.
+    #[serde(deserialize_with = "de_max_turns")]
     pub max_turns: u32,
     pub max_seconds: f64,
     pub max_tokens: u32,
+    /// Sent as JSON `reasoning_effort` on OpenAI-compatible chat requests
+    /// (Ollama, LM Studio, vLLM, openai-compatible) when non-empty after trim.
+    /// "" means not sent. OpenAI Responses, Anthropic, Gemini and OpenRouter
+    /// never send it.
+    pub reasoning_effort: String,
     /// `auto` (by provider), `pixels` or `norm1000`.
     pub coordinate_space: String,
     /// Read the front app's UI Automation tree and offer `press #N`.
@@ -107,9 +116,10 @@ impl Default for Config {
             jpeg_quality: 70,
             change_threshold: 1.5,
             heartbeat_s: 2.0,
-            max_turns: 6,
+            max_turns: 0,
             max_seconds: 120.0,
             max_tokens: 600,
+            reasoning_effort: String::new(),
             coordinate_space: "auto".into(),
             elements: true,
             verify_done: true,
@@ -250,7 +260,53 @@ pub fn redact(text: &str) -> String {
     out
 }
 
+/// Whole numbers only. 0 is the mode default. Negatives and values that do
+/// not fit in `u32` are rejected so a bad setting cannot become a silent cap.
+fn de_max_turns<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct MaxTurns;
+
+    impl<'de> serde::de::Visitor<'de> for MaxTurns {
+        type Value = u32;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a whole number of turns, 0 for the mode default")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u32, E> {
+            u32::try_from(v).map_err(|_| {
+                E::custom("max_turns must be 0 (the mode's default) or a whole number that fits")
+            })
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u32, E> {
+            u32::try_from(v).map_err(|_| {
+                if v < 0 {
+                    E::custom("max_turns must be 0 (the mode's default) or more")
+                } else {
+                    E::custom(
+                        "max_turns must be 0 (the mode's default) or a whole number that fits",
+                    )
+                }
+            })
+        }
+    }
+
+    deserializer.deserialize_any(MaxTurns)
+}
+
 impl Config {
+    /// 0 means the mode default: 10 turns in Drive, 6 otherwise. Any other
+    /// max_turns is used as-is in every mode.
+    pub fn turn_limit(&self) -> u32 {
+        if self.max_turns > 0 {
+            return self.max_turns;
+        }
+        if self.mode == Mode::Drive { 10 } else { 6 }
+    }
+
     pub fn path() -> PathBuf {
         data_dir().join("config.json")
     }
@@ -259,6 +315,11 @@ impl Config {
     /// `config.json.bad` (so a later save cannot overwrite it) and the
     /// defaults are used; the error says what was wrong.
     pub fn load_checked() -> (Config, Option<String>) {
+        // A blank folder would store notes and logs in the current directory.
+        // Runs live under this folder; there is no separate runs_dir.
+        if let Some(msg) = blank_data_dir_error(&data_dir()) {
+            return (Config::default(), Some(msg));
+        }
         let path = Self::path();
         let Ok(text) = std::fs::read_to_string(&path) else {
             return (Config::default(), None);
@@ -399,6 +460,14 @@ pub fn check_base_url(url: &str) -> Result<(), String> {
     }
 }
 
+fn blank_data_dir_error(dir: &std::path::Path) -> Option<String> {
+    if dir.as_os_str().is_empty() || dir.to_string_lossy().trim().is_empty() {
+        Some("data_dir cannot be blank (check OPENDIVE_HOME)".into())
+    } else {
+        None
+    }
+}
+
 /// `%APPDATA%\OpenDive` on Windows, `~/.config/opendive` elsewhere.
 /// `OPENDIVE_HOME` overrides it (tests, portable installs).
 pub fn data_dir() -> PathBuf {
@@ -470,7 +539,61 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"mode":"drive","max_turns":3}"#).unwrap();
         assert_eq!(c.mode, Mode::Drive);
         assert_eq!(c.max_turns, 3);
+        assert_eq!(c.turn_limit(), 3);
         assert_eq!(c.provider, Config::default().provider);
+        assert_eq!(c.reasoning_effort, "");
+    }
+
+    #[test]
+    fn turn_limit_follows_mode_unless_set() {
+        let mut c = Config::default();
+        assert_eq!(c.max_turns, 0);
+        assert_eq!(c.reasoning_effort, "");
+        for mode in [Mode::DryRun, Mode::Guide, Mode::Background] {
+            c.mode = mode;
+            assert_eq!(c.turn_limit(), 6, "{}", mode.name());
+        }
+        c.mode = Mode::Drive;
+        assert_eq!(c.turn_limit(), 10);
+
+        // An explicit limit is the same in every mode, including Drive.
+        let set: Config = serde_json::from_str(r#"{"max_turns":3}"#).unwrap();
+        assert_eq!(set.max_turns, 3);
+        let mut set = set;
+        for mode in [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Drive] {
+            set.mode = mode;
+            assert_eq!(set.turn_limit(), 3, "{}", mode.name());
+        }
+
+        let drive: Config = serde_json::from_str(r#"{"mode":"drive"}"#).unwrap();
+        assert_eq!(drive.max_turns, 0);
+        assert_eq!(drive.turn_limit(), 10);
+        let zero: Config = serde_json::from_str(r#"{"max_turns":0,"mode":"drive"}"#).unwrap();
+        assert_eq!(zero.max_turns, 0);
+        assert_eq!(zero.turn_limit(), 10);
+
+        let neg = serde_json::from_str::<Config>(r#"{"max_turns":-1}"#);
+        assert!(neg.is_err(), "negative max_turns is rejected");
+        assert!(
+            neg.unwrap_err().to_string().contains("must be 0"),
+            "0 stays a valid sentinel"
+        );
+        assert!(serde_json::from_str::<Config>(r#"{"max_turns":4294967296}"#).is_err());
+        assert!(serde_json::from_str::<Config>(r#"{"max_turns":1.5}"#).is_err());
+
+        let effort: Config = serde_json::from_str(r#"{"reasoning_effort":"none"}"#).unwrap();
+        assert_eq!(effort.reasoning_effort, "none");
+    }
+
+    #[test]
+    fn blank_data_dir_is_an_error() {
+        assert_eq!(
+            blank_data_dir_error(&PathBuf::new()).as_deref(),
+            Some("data_dir cannot be blank (check OPENDIVE_HOME)")
+        );
+        assert!(blank_data_dir_error(&PathBuf::from("   ")).is_some());
+        assert!(blank_data_dir_error(&PathBuf::from(".")).is_none());
+        assert!(blank_data_dir_error(&PathBuf::from("runs")).is_none());
     }
 
     #[test]

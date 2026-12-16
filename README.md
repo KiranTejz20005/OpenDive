@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/KiranTejz20005/OpenDive)](https://github.com/KiranTejz20005/OpenDive/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Talk, it clicks. OpenDive is a voice and screen agent for Windows, in one small Rust program.
+Talk, it clicks. OpenDive is a voice and screen agent for Windows and Linux, in one small Rust program.
 
 Hold **Ctrl+Space**, say what you want ("open Notepad and write a shopping list", "turn on dark mode"), let go. OpenDive looks at your screen, plans one command per line, and clicks and types for you. Press **Esc twice** to stop it at any time.
 
@@ -34,7 +34,27 @@ No key yet? `opendive demo` runs a dry run with a built-in demo model on a blank
 
 `opendive.exe` is a console program. Started from Explorer or the Start menu it hides its own console and runs in the tray; started from a terminal it prints there.
 
-> **Platform:** OpenDive is a Windows app (Win32 APIs). There is no Linux or macOS GUI build. CI still runs `cargo test` on Linux for the shared logic.
+## Linux
+
+OpenDive runs on Linux desktops that use X11, and on apps running under XWayland in a Wayland session. It is one `opendive` binary of about 2 MB that talks to the X server directly, with no C libraries to install.
+
+```
+cargo build --release
+opendive key set openai        # paste the key, it goes to the keyring
+opendive mode drive            # optional; it starts in dry run
+opendive                       # a notch appears at the top; hold Ctrl+Space to talk, Esc twice to stop
+```
+
+`opendive doctor` shows the display, screens, the tools it found and where keys are stored. `opendive app --live`, `opendive live`, `opendive run "task"`, `opendive mcp` and `opendive bench` work as on Windows.
+
+It uses tools you likely have already:
+
+- Microphone: `pw-record` (PipeWire), `parec` (PulseAudio) or `arecord` (ALSA).
+- Voice: `spd-say` or `espeak-ng` (optional).
+- Keys: `secret-tool` (libsecret); without it, an owner-only `keys.json` in the data folder.
+- Confirmations for risky steps: `zenity` or `kdialog`; without them the risky step is skipped.
+
+There is no tray or settings window on Linux yet: change settings with `opendive key`, `opendive mode` and `opendive provider`, or edit the file `opendive config` prints. Native Wayland apps can't be seen or driven yet, and buttons aren't read as `#N` elements (no AT-SPI yet), so the planner uses coordinates.
 
 ## Modes
 
@@ -147,6 +167,7 @@ The icon is drawn by `assets/make_icon.py` (Pillow).
 ## Tests
 
 - `cargo test` runs on any OS: the brain, grammar, safety rules, image code, MCP server, replay and bench use a fake screen, and every model provider and speech-to-text client is tested against a local stand-in server.
+- `tests/e2e-linux.sh` runs the real Linux binary on a virtual X screen (Xvfb) in CI: the commands, the owner-only key file, capture, mouse and keyboard (including non-English text), launching apps from `.desktop` files, the Ctrl+Space and Esc-twice listener, the notch, and a full push-to-talk request with a stand-in microphone.
 - `tests/e2e.ps1` runs the real `opendive.exe` on a Windows desktop in CI with a scripted model: it opens Notepad and types into it in Drive mode and reads the text back through UI Automation, checks that dangerous shell text is refused and not typed, takes real screenshots through `bench` and MCP, replays the saved run, and starts the tray app.
 
 ## What is untested
@@ -158,6 +179,8 @@ These need a real Windows PC and are not covered by CI:
 - High-DPI and multi-monitor capture, and private mode.
 - Typing non-English text, and pressing `#N` elements in a wide range of apps.
 - Credential Manager storage, the tray menu clicks and the confirmation boxes.
+
+On Linux, these need a real desktop: a real microphone and speaker, `secret-tool`, a full desktop with a window manager (CI runs without one), Wayland sessions, and high-DPI screens.
 
 Not built yet: realtime voice backends (live mode uses a voice detector plus speech to text), a separate pointer model (`point "…"` is refused; the planner uses coordinates or `#N` elements), and MCP over HTTP (stdio only).
 

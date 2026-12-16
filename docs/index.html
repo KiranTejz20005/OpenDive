@@ -5,108 +5,254 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenDive: talk, it clicks</title>
   <meta name="description" content="OpenDive is a small voice and screen agent for Windows. Say what you want, and it clicks and types for you. One 1.4 MB exe.">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("opendive-theme"); } catch (e) {}
+      if (!t) t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+      <symbol id="i-pointer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3.5l13 6.2-5.6 1.9-1.9 5.6z"/><path d="M12.6 11.8l5.4 5.4"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V6z"/><path d="M9 12l2.2 2.2L15.5 10"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
+      <symbol id="i-repeat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5M20 4v4.5h-4.5"/><path d="M4 20v-4.5h4.5"/><path d="M20 12a8 8 0 0 1-13.7 5.6L4 15.5"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
+    </defs>
+  </svg>
+
   <header class="top">
-    <a class="brand" href="#"><img src="icon.png" alt="" width="28" height="28">OpenDive</a>
-    <nav>
-      <a href="#how">How it works</a>
-      <a href="#modes">Modes</a>
-      <a href="#privacy">Privacy</a>
-      <a href="#start" class="pill">Get started</a>
-    </nav>
+    <div class="wrap">
+      <a class="brand" href="#"><img src="icon.png" alt="" width="26" height="26">OpenDive</a>
+      <nav class="nav" aria-label="Main">
+        <a href="#how">How it works</a>
+        <a href="#modes">Modes</a>
+        <a href="#privacy">Privacy</a>
+        <a href="#faq">FAQ</a>
+        <button class="icon-button" type="button" id="theme" aria-label="Switch light and dark">
+          <svg class="moon"><use href="#i-moon"/></svg><svg class="sun"><use href="#i-sun"/></svg>
+        </button>
+        <a href="#start" class="pill solid small">Get started</a>
+      </nav>
+    </div>
   </header>
 
   <main>
-    <section class="hero">
-      <img class="hero-icon" src="icon.png" alt="OpenDive icon: a parachute carrying a pointer" width="112" height="112">
-      <h1>Talk, it clicks.</h1>
-      <p class="lead">OpenDive is a voice and screen agent for Windows. Hold Ctrl+Space, say what you want, let go. It looks at your screen and clicks and types for you.</p>
-      <div class="cta">
-        <a class="button" href="#start">Get started</a>
-        <a class="button ghost" href="https://github.com/KiranTejz20005/freefall-windows">View the code</a>
-      </div>
-      <ul class="facts">
-        <li><strong>1.4 MB</strong> one exe</li>
-        <li><strong>No installer</strong> no runtime</li>
-        <li><strong>Esc twice</strong> stops it</li>
-      </ul>
-    </section>
-
-    <section class="demo" aria-label="Example">
-      <div class="window">
-        <div class="bar"><span></span><span></span><span></span></div>
-        <div class="screen">
-          <p class="said">&ldquo;Open Notepad and write a shopping list&rdquo;</p>
-          <pre><code>open "Notepad"
-wait 1500
-type "Milk, eggs, bread"
-done "Wrote the list in Notepad."</code></pre>
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="fade-up">
+        <p class="meta"><span>v0.1.0</span><span aria-hidden="true">·</span><span>Windows 10 and 11</span><span aria-hidden="true">·</span><span>one 1.4 MB exe</span><span aria-hidden="true">·</span><span>MIT</span></p>
+        <h1 id="hero-title" class="display">OpenDive<span>Talk, and it clicks.</span></h1>
+        <p class="lead">A voice and screen agent for Windows. Hold <kbd>Ctrl</kbd> <kbd>Space</kbd>, say what you want and let go. It looks at your screen, then clicks and types for you.</p>
+        <div class="cta">
+          <a class="pill solid" href="#start">Get started <svg><use href="#i-arrow"/></svg></a>
+          <a class="pill outline" href="https://github.com/KiranTejz20005/freefall-windows">View the code</a>
         </div>
       </div>
-      <p class="caption">Every step is one plain command line, checked by the safety gate before it runs.</p>
+
+      <div class="surface preview fade-up delay" role="img" aria-label="Example run: OpenDive opens Notepad and types a shopping list">
+        <div class="bar">
+          <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span>opendive</span>
+          <span class="mode">drive</span>
+        </div>
+        <div class="body">
+          <p class="said"><small class="eyebrow">You said</small>&ldquo;Open Notepad and write a shopping list&rdquo;</p>
+          <ol class="steps-log">
+            <li><span class="n">01</span><code>open "Notepad"</code><span class="verdict">allowed</span></li>
+            <li><span class="n">02</span><code>wait 1500</code><span class="verdict">allowed</span></li>
+            <li><span class="n">03</span><code>type "Milk, eggs, bread"</code><span class="verdict">allowed</span></li>
+            <li><span class="n">04</span><code>done "Wrote the list in Notepad."</code><span class="verdict ask">done</span></li>
+          </ol>
+        </div>
+        <p class="caption">Every step is one plain command line, checked by the safety gate before it runs.</p>
+      </div>
+
+      <section class="glance" aria-label="At a glance">
+        <p>Small on purpose,<br>careful by default.</p>
+        <ul class="stats">
+          <li class="tile"><b>1.4 MB</b><span>one exe, no installer</span></li>
+          <li class="tile"><b>17 MB</b><span>memory in the tray</span></li>
+          <li class="tile"><b>4</b><span>modes, dry run first</span></li>
+          <li class="tile"><b>Esc ×2</b><span>stops it at once</span></li>
+        </ul>
+      </section>
     </section>
 
-    <section id="how" class="grid">
-      <h2>How it works</h2>
-      <div class="card"><span class="n">1</span><h3>You ask</h3><p>Hold Ctrl+Space and talk, or type into the box from the tray. Simple requests like &ldquo;scroll down&rdquo; run at once, without a model.</p></div>
-      <div class="card"><span class="n">2</span><h3>It looks</h3><p>A screenshot of the screen under your pointer, plus the app's buttons and fields from UI Automation, goes to the model you picked.</p></div>
-      <div class="card"><span class="n">3</span><h3>It acts</h3><p>The model answers in short command lines. Each one passes a safety gate, then OpenDive clicks, types or presses keys, and looks again.</p></div>
+    <section id="how" class="band alt" aria-labelledby="how-title">
+      <div class="wrap">
+        <div class="heading">
+          <h2 id="how-title" class="display">How it works</h2>
+          <p>From what you say to what happens on screen, in three steps.</p>
+        </div>
+        <ol class="how">
+          <li class="tile">
+            <span class="round"><svg><use href="#i-mic"/></svg></span>
+            <span class="eyebrow">Step 1</span>
+            <h3>You ask</h3>
+            <p>Hold Ctrl+Space and talk, or type into the box from the tray. Simple requests like &ldquo;scroll down&rdquo; run at once, without a model.</p>
+          </li>
+          <li class="tile">
+            <span class="round"><svg><use href="#i-eye"/></svg></span>
+            <span class="eyebrow">Step 2</span>
+            <h3>It looks</h3>
+            <p>A screenshot of the screen under your pointer, plus the app's buttons and fields from UI Automation, goes to the model you picked.</p>
+          </li>
+          <li class="tile">
+            <span class="round"><svg><use href="#i-pointer"/></svg></span>
+            <span class="eyebrow">Step 3</span>
+            <h3>It acts</h3>
+            <p>The model answers in short command lines. Each one passes the safety gate, then OpenDive clicks, types or presses keys, and looks again.</p>
+          </li>
+        </ol>
+      </div>
     </section>
 
-    <section id="modes" class="modes">
-      <h2>Four modes</h2>
-      <dl>
-        <div><dt>Dry run</dt><dd>The default. It draws what it would do and touches nothing.</dd></div>
-        <div><dt>Drive</dt><dd>Clicks, types and presses keys for you. Risky steps ask first.</dd></div>
-        <div><dt>Guide</dt><dd>Points at what to click. You do the clicking.</dd></div>
-        <div><dt>Background</dt><dd>Keyboard only, so you keep the mouse.</dd></div>
-      </dl>
+    <section id="modes" class="band" aria-labelledby="modes-title">
+      <div class="wrap">
+        <div class="heading">
+          <h2 id="modes-title" class="display">Four modes, one gate</h2>
+          <p>Start by watching what it would do. Hand over the mouse when you trust it.</p>
+        </div>
+        <div class="split">
+          <dl class="surface modes">
+            <div><dt>Dry run<small class="eyebrow">Default</small></dt><dd>Draws what it would do and touches nothing.</dd></div>
+            <div><dt>Drive</dt><dd>Clicks, types and presses keys for you. Risky steps ask first.</dd></div>
+            <div><dt>Guide</dt><dd>Points at what to click. You do the clicking.</dd></div>
+            <div><dt>Background</dt><dd>Keyboard only, so you keep the mouse.</dd></div>
+          </dl>
+          <div class="cards">
+            <div class="surface card">
+              <span class="round"><svg><use href="#i-shield"/></svg></span>
+              <h3>Asks before risky steps</h3>
+              <p>Sending, deleting, paying, passwords and shell commands need your yes. Dangerous shell text is refused, even when typed in pieces.</p>
+            </div>
+            <div class="surface card">
+              <span class="round"><svg><use href="#i-stop"/></svg></span>
+              <h3>Stops when you say</h3>
+              <p>Esc twice stops it and lets go of any held key. If the stop watcher isn't running, OpenDive won't act at all.</p>
+            </div>
+            <div class="surface card">
+              <span class="round"><svg><use href="#i-repeat"/></svg></span>
+              <h3>Doesn't loop</h3>
+              <p>If the model tries the same thing twice and it didn't work, OpenDive stops before a third identical try.</p>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
-    <section class="grid three">
-      <h2>Built to be careful</h2>
-      <div class="card"><h3>Asks before risky steps</h3><p>Sending, deleting, paying, passwords and shell commands need your yes. Dangerous shell text is refused, even when typed in pieces.</p></div>
-      <div class="card"><h3>Stops when you say</h3><p>Esc twice stops it at once and lets go of any held key. If the stop watcher isn't running, OpenDive won't act at all.</p></div>
-      <div class="card"><h3>Doesn't loop</h3><p>If the model tries the same thing twice and it didn't work, OpenDive stops before a third identical try.</p></div>
+    <section id="privacy" class="band alt" aria-labelledby="privacy-title">
+      <div class="wrap">
+        <div class="surface feature">
+          <div>
+            <p class="eyebrow">Privacy</p>
+            <h2 id="privacy-title" class="display">What leaves your PC</h2>
+            <p class="intro">Bring your own model. Pick a cloud service, or run one locally and keep everything on your machine. Other agents can drive OpenDive too, through its MCP server.</p>
+            <p class="chips"><span>openai</span><span>anthropic</span><span>gemini</span><span>openrouter</span><span>ollama</span><span>lmstudio</span><span>vllm</span><span>mcp</span></p>
+          </div>
+          <ul class="checks">
+            <li><svg><use href="#i-check"/></svg><span>Screenshots and your request go only to the model service you choose. Use Ollama or LM Studio to keep them on your machine.</span></li>
+            <li><svg><use href="#i-check"/></svg><span>Your voice is sent for speech to text only while you hold Ctrl+Space or live mode is on. Audio is never saved.</span></li>
+            <li><svg><use href="#i-check"/></svg><span>API keys live in Windows Credential Manager, never in a file, and are removed from logs.</span></li>
+            <li><svg><use href="#i-check"/></svg><span>OpenDive's own overlay is left out of its screenshots.</span></li>
+          </ul>
+        </div>
+      </div>
     </section>
 
-    <section id="privacy" class="privacy">
-      <h2>What leaves your PC</h2>
-      <ul>
-        <li>Screenshots and your request go only to the model service you choose. Use a local model through Ollama or LM Studio to keep them on your machine.</li>
-        <li>Your voice is sent for speech to text only while you hold Ctrl+Space or live mode is on. Audio is never saved.</li>
-        <li>API keys live in Windows Credential Manager, never in a file, and are removed from logs.</li>
-        <li>OpenDive's own overlay is left out of its screenshots.</li>
-      </ul>
-    </section>
+    <section id="start" class="band" aria-labelledby="start-title">
+      <div class="wrap">
+        <div class="heading">
+          <h2 id="start-title" class="display">Get started</h2>
+          <p>Four steps, and no installer.</p>
+        </div>
+        <div class="split">
+          <ol class="surface modes start-steps">
+            <li><span>Get <code>opendive.exe</code> from the repo's releases, or build it with <code>cargo build --release</code>.</span></li>
+            <li><span>Run it. A tray icon appears with a short welcome.</span></li>
+            <li><span>Pick <em>API keys</em> in the tray menu, paste a key and press Test.</span></li>
+            <li><span>Hold Ctrl+Space and talk. Switch the mode to Drive when you trust it.</span></li>
+          </ol>
+          <div>
+            <div class="surface terminal">
+              <div class="bar">PowerShell</div>
+<pre><code><span class="c"># a dry run with the built-in demo model, no key needed</span>
+opendive demo
 
-    <section class="models">
-      <h2>Bring your own model</h2>
-      <p>OpenAI, Anthropic, Gemini and OpenRouter, or any OpenAI-compatible local server: Ollama, LM Studio, vLLM. Other agents can drive it too, through its MCP server.</p>
-      <p class="chips"><span>openai</span><span>anthropic</span><span>gemini</span><span>openrouter</span><span>ollama</span><span>lmstudio</span><span>vllm</span><span>mcp</span></p>
-    </section>
+<span class="c"># one task from the command line</span>
+opendive run "open notepad and type hello" --mode drive
 
-    <section id="start" class="start">
-      <h2>Get started</h2>
-      <ol>
-        <li>Get <code>opendive.exe</code> from the repo's releases, or build it with <code>cargo build --release</code>.</li>
-        <li>Run it. A tray icon appears with a short welcome.</li>
-        <li>Pick <em>Set API key</em> in the tray menu, or run <code>opendive key set openrouter</code>.</li>
-        <li>Hold Ctrl+Space and talk. Switch the mode to Drive when you trust it.</li>
-      </ol>
-      <p class="muted">No key yet? <code>opendive demo</code> shows a dry run with a built-in demo model.</p>
-      <pre class="cli"><code>opendive run "open notepad and type hello" --mode drive
+<span class="c"># check your setup, or let another agent drive it</span>
 opendive doctor
 opendive mcp</code></pre>
+            </div>
+            <p class="muted">Windows 10 or 11, 64-bit.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="band alt" aria-labelledby="faq-title">
+      <div class="wrap">
+        <div class="heading">
+          <h2 id="faq-title" class="display">Questions</h2>
+        </div>
+        <div class="faq">
+          <details>
+            <summary>Do I need an API key to try it?<svg><use href="#i-plus"/></svg></summary>
+            <p>No. <code>opendive demo</code> shows a dry run with a built-in demo model. For real tasks, use a key from OpenAI, Anthropic, Gemini or OpenRouter, or a local model through Ollama or LM Studio.</p>
+          </details>
+          <details>
+            <summary>Will it click things I didn't ask for?<svg><use href="#i-plus"/></svg></summary>
+            <p>It starts in dry run, which only draws what it would do. In Drive mode, every step passes the safety gate first, and risky steps like sending, deleting or paying wait for your yes.</p>
+          </details>
+          <details>
+            <summary>How do I stop it?<svg><use href="#i-plus"/></svg></summary>
+            <p>Press Esc twice. It stops at once and lets go of any key it was holding. If that watcher can't start, OpenDive refuses to send any input at all.</p>
+          </details>
+          <details>
+            <summary>Does my screen leave my PC?<svg><use href="#i-plus"/></svg></summary>
+            <p>Only to the model service you choose, and only while a task runs. With a local model, nothing leaves your machine.</p>
+          </details>
+          <details>
+            <summary>What does it run on?<svg><use href="#i-plus"/></svg></summary>
+            <p>Windows 10 or 11, 64-bit. It's a single Rust exe with no installer and no runtime to set up.</p>
+          </details>
+        </div>
+      </div>
     </section>
   </main>
 
-  <footer>
-    <p>OpenDive is open source under the MIT license. Windows 10 or 11, 64-bit.</p>
+  <footer class="foot">
+    <div class="wrap">
+      <span>OpenDive is open source under the MIT license.</span>
+      <span class="mono">Set in Geist · <a href="https://github.com/KiranTejz20005/freefall-windows">Source</a></span>
+    </div>
   </footer>
+
+  <script>
+    document.getElementById("theme").addEventListener("click", function () {
+      var root = document.documentElement;
+      var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { localStorage.setItem("opendive-theme", next); } catch (e) {}
+    });
+  </script>
 </body>
 </html>

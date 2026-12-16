@@ -17,7 +17,7 @@ A landing page is in [`docs/`](docs/index.html).
 
 1. Download `opendive.exe` (or build it, below) and put it anywhere.
 2. Run it. A tray icon appears and a short welcome explains the keys.
-3. Set a model key from the tray menu (**Set API key…**), or from a terminal:
+3. Add a model key from the tray menu (**API keys…**), where a Test button checks each key, or from a terminal:
 
    ```
    opendive key set openrouter
@@ -78,9 +78,9 @@ Settings are in `%APPDATA%\OpenDive\config.json` (set `OPENDIVE_HOME` to use ano
 - Local or self-hosted, OpenAI-compatible: `ollama:…`, `lmstudio:…`, `vllm:…`, `openai-compatible:…` (set `base_urls`, or `OPENDIVE_<VENDOR>_BASE_URL`)
 - `fake:demo`, and `fake:script:FILE`, which plays model replies from a file (turns separated by lines of `---`), for tests and demos.
 
-Keys are read from Credential Manager (`OpenDive/<vendor>`), or from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`.
+Keys are read from Credential Manager (`OpenDive/<vendor>`), or from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `CARTESIA_API_KEY`, `NVIDIA_API_KEY`. If the chosen planner or speech service has no key, OpenDive switches to one that has a key (Anthropic, then Gemini, then OpenAI, then OpenRouter).
 
-Speech to text uses `stt` (default `openai:gpt-4o-mini-transcribe`, or `gemini:…`). Noise tags like `[music]` are removed, and quoted dictation after "type" is kept as said. Spoken replies use the built-in Windows voice, offline.
+Speech to text uses `stt`: `gemini:gemini-3.1-flash-lite` (default), `openai:gpt-transcribe`, `groq:whisper-large-v3-turbo`, `cartesia:ink-whisper` or `nvidia:parakeet-tdt-0.6b`. Noise tags like `[music]` are removed, and quoted dictation after "type" is kept as said. Spoken replies use the built-in Windows voice, offline.
 
 ### MCP server
 
@@ -158,3 +158,5 @@ Not built yet: realtime voice backends (live mode uses a voice detector plus spe
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The bundled [Geist](https://vercel.com/font) font (assets/fonts) is © Vercel, under the SIL Open Font License 1.1 ([OFL.txt](assets/fonts/OFL.txt)).

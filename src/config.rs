@@ -97,7 +97,7 @@ impl Default for Config {
         Config {
             provider: "openrouter:google/gemini-3.1-flash-lite".into(),
             decider: "local".into(),
-            stt: "openai:gpt-4o-mini-transcribe".into(),
+            stt: "gemini:gemini-3.1-flash-lite".into(),
             mode: Mode::DryRun,
             confirmations: true,
             speak: true,
@@ -141,7 +141,31 @@ pub const KEY_ENVS: &[(&str, &[&str])] = &[
     ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
     ("openrouter", &["OPENROUTER_API_KEY"]),
     ("openai-compatible", &["OPENAI_COMPATIBLE_API_KEY"]),
+    ("groq", &["GROQ_API_KEY"]),
+    ("cartesia", &["CARTESIA_API_KEY"]),
+    ("nvidia", &["NVIDIA_API_KEY"]),
 ];
+
+/// Planner choices tried in order when the chosen one has no key.
+pub const AUTO_PROVIDERS: &[&str] = &[
+    "anthropic:claude-haiku-5-5",
+    "gemini:gemini-3.1-flash-lite",
+    "openai:gpt-6-luna",
+    "openrouter:google/gemini-3.1-flash-lite",
+];
+
+/// Speech to text choices tried in order when the chosen one has no key.
+pub const AUTO_STT: &[&str] = &[
+    "gemini:gemini-3.1-flash-lite",
+    "openai:gpt-transcribe",
+    "groq:whisper-large-v3-turbo",
+    "cartesia:ink-whisper",
+];
+
+/// Vendors that run without a key (on this PC, or the offline demo).
+pub fn needs_key(vendor: &str) -> bool {
+    !matches!(vendor, "fake" | "ollama" | "lmstudio" | "vllm" | "local")
+}
 
 pub fn default_base_url(vendor: &str) -> Option<&'static str> {
     Some(match vendor {
@@ -273,6 +297,52 @@ impl Config {
         std::fs::write(&p, serde_json::to_string_pretty(self).unwrap()).map_err(|e| e.to_string())
     }
 
+    /// When the planner or speech to text points at a service with no key,
+    /// switch it to one that has a key. Returns a plain line per change.
+    pub fn auto_pick(&mut self) -> Vec<String> {
+        let me = self.clone();
+        self.auto_pick_with(|v| me.api_key(v).is_some())
+    }
+
+    pub fn auto_pick_with(&mut self, has_key: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut notes = Vec::new();
+        let ok = |spec: &str| {
+            let v = split_spec(spec).0;
+            !needs_key(&v) || has_key(key_vendor(&v))
+        };
+        if !ok(&self.provider)
+            && let Some(p) = AUTO_PROVIDERS.iter().find(|p| ok(p))
+        {
+            notes.push(format!(
+                "No key for {}, so OpenDive now uses {p}.",
+                split_spec(&self.provider).0
+            ));
+            self.provider = p.to_string();
+        }
+        if !ok(&self.stt)
+            && let Some(p) = AUTO_STT.iter().find(|p| ok(p))
+        {
+            notes.push(format!(
+                "No key for {} speech to text, so OpenDive now uses {p}.",
+                split_spec(&self.stt).0
+            ));
+            self.stt = p.to_string();
+        }
+        notes
+    }
+
+    /// Plain reason a request can't run yet, or None when it can.
+    pub fn missing_key(&self) -> Option<String> {
+        let v = split_spec(&self.provider).0;
+        if needs_key(&v) && self.api_key(&v).is_none() {
+            Some(format!(
+                "No API key for {v}. Open Settings > API keys from the tray menu and add one."
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn api_key(&self, vendor: &str) -> Option<String> {
         let vendor = key_vendor(vendor);
         if let Some((_, envs)) = KEY_ENVS.iter().find(|(v, _)| *v == vendor) {
@@ -347,6 +417,41 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn picks_a_provider_and_speech_with_a_key() {
+        let mut c = Config::default();
+        let notes = c.auto_pick_with(|v| v == "anthropic" || v == "gemini");
+        assert_eq!(c.provider, "anthropic:claude-haiku-5-5");
+        assert_eq!(c.stt, "gemini:gemini-3.1-flash-lite");
+        assert_eq!(notes.len(), 1);
+
+        let mut c = Config::default();
+        c.auto_pick_with(|v| v == "gemini");
+        assert_eq!(c.provider, "gemini:gemini-3.1-flash-lite");
+
+        let mut c = Config::default();
+        c.stt = "openai:gpt-transcribe".into();
+        c.auto_pick_with(|v| v == "anthropic");
+        assert_eq!(c.provider, "anthropic:claude-haiku-5-5");
+        assert_eq!(
+            c.stt, "openai:gpt-transcribe",
+            "no speech key anywhere: left alone"
+        );
+
+        let mut c = Config::default();
+        c.provider = "openrouter:x".into();
+        assert!(
+            c.auto_pick_with(|v| v == "openrouter" || v == "gemini")
+                .is_empty()
+        );
+
+        let mut c = Config::default();
+        c.provider = "ollama:qwen3-vl:8b".into();
+        c.auto_pick_with(|_| false);
+        assert_eq!(c.provider, "ollama:qwen3-vl:8b");
+    }
 
     #[test]
     fn specs_modes_and_urls() {

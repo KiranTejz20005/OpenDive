@@ -171,8 +171,11 @@ pub fn coordinate_space(p: &dyn Provider, setting: &str) -> Space {
 }
 
 fn need_key(key: &Option<String>, vendor: &str, env: &str) -> Result<String, String> {
-    key.clone()
-        .ok_or_else(|| format!("no {vendor} API key: add it in Settings or set {env}"))
+    key.clone().ok_or_else(|| {
+        format!(
+            "No {vendor} API key. Add one in Settings > API keys from the tray menu, or set {env}."
+        )
+    })
 }
 
 // ---------------------------------------------------------------- OpenAI
@@ -226,7 +229,7 @@ impl Provider for OpenAI {
             &[("Authorization", format!("Bearer {key}"))],
             &self.payload(messages, images, max_tokens),
         )
-        .map_err(|e| format!("OpenAI: {e}"))?;
+        .map_err(|e| plain_error("OpenAI", &self.model, &e))?;
         clock.headers();
         let mut finished = false;
         sse(&mut *r, &mut |d| {
@@ -335,7 +338,7 @@ impl Provider for Anthropic {
             ],
             &self.payload(messages, images, max_tokens),
         )
-        .map_err(|e| format!("Anthropic: {e}"))?;
+        .map_err(|e| plain_error("Anthropic", &self.model, &e))?;
         clock.headers();
         let mut finished = false;
         sse(&mut *r, &mut |d| {
@@ -516,10 +519,25 @@ impl Provider for Gemini {
                 Err(e) if thinking.is_some() && !yielded && e.contains("HTTP 400") => {
                     *self.thinking.lock().unwrap() = None;
                 }
-                Err(e) => return Err(format!("Gemini: {e}")),
+                Err(e) => return Err(plain_error("Gemini", &self.model, &e)),
             }
         }
     }
+}
+
+/// A failed model call as a plain sentence: bad key, unknown model, no network.
+pub fn plain_error(vendor: &str, model: &str, e: &str) -> String {
+    let label = match vendor {
+        "openrouter" => "OpenRouter",
+        "ollama" => "Ollama",
+        "lmstudio" => "LM Studio",
+        v => v,
+    };
+    let (status, body) = crate::audio::split_http_error(e);
+    if status.is_none() && !e.to_lowercase().contains("network") && !e.contains("timed out") {
+        return format!("{label}: {}", crate::config::redact(e));
+    }
+    crate::audio::describe_http_error(label, status, body, model)
 }
 
 // ------------------------------------------------ OpenAI-compatible servers
@@ -577,7 +595,7 @@ impl Provider for Compatible {
             headers.push(("Authorization", format!("Bearer {k}")));
         } else if self.vendor == "openrouter" {
             return Err(
-                "no OpenRouter API key: add it in Settings or set OPENROUTER_API_KEY".into(),
+                "No OpenRouter API key. Add one in Settings > API keys from the tray menu, or set OPENROUTER_API_KEY.".into(),
             );
         }
         if self.vendor == "openrouter" {
@@ -589,7 +607,7 @@ impl Provider for Compatible {
             &headers,
             &Self::payload(&self.model, messages, images, max_tokens),
         )
-        .map_err(|e| format!("{}: {e}", self.vendor))?;
+        .map_err(|e| plain_error(&self.vendor, &self.model, &e))?;
         clock.headers();
         sse(&mut *r, &mut |d| {
             if d == "[DONE]" {

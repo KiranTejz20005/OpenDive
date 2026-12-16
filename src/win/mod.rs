@@ -8,6 +8,8 @@ pub mod computer;
 pub mod creds;
 pub mod hook;
 pub mod input;
+pub mod paint;
+pub mod settings;
 pub mod shell;
 pub mod tts;
 pub mod ui;

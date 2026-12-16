@@ -1,15 +1,19 @@
 //! Voice: WAV encoding, an energy voice detector, and speech to text.
 //!
-//! STT backends (one `vendor:model` string):
+//! STT backends (one `vendor:model` string; an empty model takes the
+//! vendor's default from [`STT_VENDORS`]):
 //! - `openai:<model>` and any OpenAI-compatible `/audio/transcriptions`
-//!   (`groq:`, `openai-compatible:`, `vllm:` ...)
+//!   (`openai-compatible:`, `vllm:` ...)
+//! - `groq:<model>` Groq's OpenAI-compatible endpoint
+//! - `cartesia:<model>` Cartesia batch `/stt`
+//! - `nvidia:<model>` NVIDIA speech NIM over HTTPS (hosted or self-hosted)
 //! - `gemini:<model>` generateContent with inline WAV
 //! - `fake:<text>` returns the text (tests)
 
 use serde_json::{Value, json};
 
-use crate::config::{Config, split_spec};
-use crate::http::{post_bytes, post_json};
+use crate::config::{Config, check_base_url, split_spec};
+use crate::http::post_bytes;
 use crate::image::base64;
 
 pub const RATE: u32 = 16_000;
@@ -134,6 +138,370 @@ pub trait Stt: Send + Sync {
     fn transcribe(&self, samples: &[i16]) -> Result<String, String>;
 }
 
+/// Speech-to-text vendors offered in Settings: (vendor id, label, default model).
+/// The vendor id is also the key's id in Settings > API keys.
+///
+/// Checked against each vendor's docs in December 2026:
+/// - OpenAI: <https://developers.openai.com/api/docs/guides/speech-to-text>
+///   (`gpt-transcribe` is the recommended model; `whisper-1` and the
+///   `gpt-4o-*-transcribe` models are deprecated and shut down 2027-02-26).
+/// - Gemini: <https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite>
+///   (stable, takes audio input).
+/// - Groq: <https://console.groq.com/docs/speech-to-text>
+/// - Cartesia: <https://docs.cartesia.ai/api-reference/stt/transcribe>
+/// - NVIDIA: <https://build.nvidia.com/nvidia/parakeet-tdt-0_6b/api> (see
+///   [`NVIDIA_HTTPS_MODELS`] for what is and isn't verified).
+pub const STT_VENDORS: &[(&str, &str, &str)] = &[
+    ("openai", "OpenAI", "gpt-transcribe"),
+    ("gemini", "Google Gemini", "gemini-3.1-flash-lite"),
+    ("groq", "Groq", "whisper-large-v3-turbo"),
+    ("cartesia", "Cartesia", "ink-whisper"),
+    ("nvidia", "NVIDIA", "parakeet-tdt-0.6b"),
+];
+
+/// Groq's OpenAI-compatible API (Bearer key, `/audio/transcriptions`).
+pub const GROQ_BASE: &str = "https://api.groq.com/openai/v1";
+/// Cartesia's REST API; batch speech to text is `POST {base}/stt`.
+pub const CARTESIA_BASE: &str = "https://api.cartesia.ai";
+/// The `Cartesia-Version` header. The docs list this as the only allowed value.
+pub const CARTESIA_VERSION: &str = "2026-08-14";
+
+/// NVIDIA hosted models (build.nvidia.com) that have a plain HTTPS
+/// transcription endpoint: (model id, NVCF function id). The request goes to
+/// `https://<function id>.invocation.api.nvcf.nvidia.com/v1/audio/transcriptions`
+/// with `Authorization: Bearer <key>`.
+///
+/// Partly verified: the model's API page shows this HTTPS endpoint, but its
+/// overview page says the free hosted endpoint is "not available", so the
+/// call may be refused for some accounts. NVIDIA's other hosted speech
+/// models (whisper-large-v3, parakeet-tdt-0.6b-v2, nemotron-asr-streaming...)
+/// are gRPC only (Riva at grpc.nvcf.nvidia.com) and are not supported.
+/// A self-hosted NVIDIA speech NIM works through `OPENDIVE_NVIDIA_BASE_URL`
+/// (e.g. `http://localhost:9000/v1`).
+pub const NVIDIA_HTTPS_MODELS: &[(&str, &str)] =
+    &[("parakeet-tdt-0.6b", "2b940e91-a70e-4483-a958-d50408b96589")];
+
+/// The key id for a speech-to-text vendor (keys are stored per vendor id).
+pub fn stt_key_vendor(vendor: &str) -> &str {
+    match vendor {
+        "google" => "gemini",
+        v => v,
+    }
+}
+
+/// The name to show a person for a vendor id ("groq" -> "Groq").
+pub fn stt_vendor_label(vendor: &str) -> String {
+    let v = stt_key_vendor(vendor);
+    match STT_VENDORS.iter().find(|(id, _, _)| *id == v) {
+        Some((_, label, _)) => (*label).to_string(),
+        None => match v {
+            "openrouter" => "OpenRouter".into(),
+            "ollama" => "Ollama".into(),
+            "lmstudio" => "LM Studio".into(),
+            "vllm" => "vLLM".into(),
+            "openai-compatible" => "the speech server".into(),
+            other => other.to_string(),
+        },
+    }
+}
+
+fn default_stt_model(vendor: &str) -> Option<&'static str> {
+    let v = stt_key_vendor(vendor);
+    STT_VENDORS
+        .iter()
+        .find(|(id, _, _)| *id == v)
+        .map(|(_, _, m)| *m)
+}
+
+fn missing_key(label: &str) -> String {
+    format!("No {label} API key. Add one in Settings > API keys.")
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max {
+        one_line
+    } else {
+        let mut s: String = one_line.chars().take(max).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// The message inside a vendor's JSON error body, if there is one.
+fn error_message(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let candidates = [
+        &v["error"]["message"],
+        &v["error"],
+        &v["message"],
+        &v["detail"],
+        &v["title"],
+    ];
+    candidates
+        .iter()
+        .find_map(|c| c.as_str().filter(|s| !s.trim().is_empty()))
+        .map(str::to_string)
+}
+
+/// A plain sentence for a failed request, for a person who doesn't know HTTP.
+/// `status` is `None` when the service couldn't be reached at all (then
+/// `body` is the network error).
+pub fn describe_http_error(
+    vendor_label: &str,
+    status: Option<u16>,
+    body: &str,
+    model: &str,
+) -> String {
+    let body = crate::config::redact(body);
+    let Some(code) = status else {
+        let reason = body
+            .trim()
+            .trim_start_matches("network error:")
+            .trim_start_matches("Network Error:")
+            .trim();
+        let reason = if reason.is_empty() {
+            "no response".to_string()
+        } else {
+            shorten(reason, 120)
+        };
+        return format!("Couldn't reach {vendor_label}: {reason}");
+    };
+    let msg = error_message(&body).unwrap_or_else(|| body.trim().to_string());
+    let lower = msg.to_lowercase();
+    let model_unknown = lower.contains("model_not_found")
+        || lower.contains("model not found")
+        || (lower.contains("model")
+            && (lower.contains("does not exist")
+                || lower.contains("not found")
+                || lower.contains("not supported")
+                || lower.contains("unknown")
+                || lower.contains("invalid")));
+    match code {
+        401 | 403 => format!("{vendor_label} rejected the API key ({code})."),
+        404 => format!("{vendor_label} doesn't know the model '{model}' (404)."),
+        400 | 422 if model_unknown => {
+            format!("{vendor_label} doesn't know the model '{model}' ({code}).")
+        }
+        402 => format!("{vendor_label} says the account is out of credit (402)."),
+        413 => format!("The recording was too long for {vendor_label} (413)."),
+        429 => format!(
+            "{vendor_label} says there were too many requests or the account is out of credit (429). Try again in a moment."
+        ),
+        500..=599 => {
+            format!("{vendor_label} had a problem on its side ({code}). Try again in a moment.")
+        }
+        _ if msg.is_empty() => format!("{vendor_label} returned an error ({code})."),
+        _ => format!(
+            "{vendor_label} returned an error ({code}): {}",
+            shorten(&msg, 160)
+        ),
+    }
+}
+
+/// Split an error from [`crate::http`] ("HTTP 404: body" or "network error: ...")
+/// into a status and the rest.
+pub fn split_http_error(e: &str) -> (Option<u16>, &str) {
+    if let Some(rest) = e.strip_prefix("HTTP ") {
+        let (code, body) = rest.split_once(':').unwrap_or((rest, ""));
+        if let Ok(c) = code.trim().parse::<u16>() {
+            return (Some(c), body.trim());
+        }
+    }
+    (None, e)
+}
+
+/// One built speech-to-text request: what [`send`] posts.
+#[derive(Debug, Clone)]
+pub struct SttRequest {
+    pub url: String,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+impl SttRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn boundary() -> String {
+    format!(
+        "opendive{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(7)
+    )
+}
+
+fn multipart_request(
+    url: String,
+    mut headers: Vec<(&'static str, String)>,
+    boundary: &str,
+    fields: &[(&str, &str)],
+    wav: &[u8],
+) -> SttRequest {
+    headers.push((
+        "Content-Type",
+        format!("multipart/form-data; boundary={boundary}"),
+    ));
+    SttRequest {
+        url,
+        headers,
+        body: multipart(boundary, fields, "file", "speech.wav", "audio/wav", wav),
+    }
+}
+
+/// OpenAI `/audio/transcriptions` and the APIs that copy it (Groq, vLLM ...).
+pub fn openai_request(
+    base: &str,
+    model: &str,
+    key: Option<&str>,
+    wav: &[u8],
+    boundary: &str,
+) -> SttRequest {
+    let mut fields = vec![("model", model)];
+    // gpt-transcribe replies with JSON by default; its docs don't list a
+    // `response_format` option, so don't send one. Others get "json".
+    if !model.starts_with("gpt-transcribe") {
+        fields.push(("response_format", "json"));
+    }
+    let headers = key
+        .map(|k| vec![("Authorization", format!("Bearer {k}"))])
+        .unwrap_or_default();
+    multipart_request(
+        format!("{base}/audio/transcriptions"),
+        headers,
+        boundary,
+        &fields,
+        wav,
+    )
+}
+
+/// Cartesia batch speech to text: `POST {base}/stt`, Bearer key,
+/// `Cartesia-Version`, form fields `file` and `model`. `language` is left at
+/// Cartesia's default ("en").
+pub fn cartesia_request(
+    base: &str,
+    model: &str,
+    key: &str,
+    wav: &[u8],
+    boundary: &str,
+) -> SttRequest {
+    multipart_request(
+        format!("{base}/stt"),
+        vec![
+            ("Authorization", format!("Bearer {key}")),
+            ("Cartesia-Version", CARTESIA_VERSION.to_string()),
+        ],
+        boundary,
+        &[("model", model)],
+        wav,
+    )
+}
+
+/// NVIDIA speech NIM `POST {base}/audio/transcriptions`. The NIM needs a
+/// `language` or a `model`; the hosted endpoint picks the model from its
+/// function id, so `model` is sent only when given (self-hosted NIM).
+pub fn nvidia_request(
+    base: &str,
+    model: Option<&str>,
+    key: Option<&str>,
+    wav: &[u8],
+    boundary: &str,
+) -> SttRequest {
+    let mut fields = vec![("language", "en-US")];
+    if let Some(m) = model.filter(|m| !m.is_empty()) {
+        fields.push(("model", m));
+    }
+    let headers = key
+        .map(|k| vec![("Authorization", format!("Bearer {k}"))])
+        .unwrap_or_default();
+    multipart_request(
+        format!("{base}/audio/transcriptions"),
+        headers,
+        boundary,
+        &fields,
+        wav,
+    )
+}
+
+/// Gemini `generateContent` with the WAV inline.
+pub fn gemini_request(base: &str, model: &str, key: &str, wav: &[u8]) -> SttRequest {
+    let body = json!({
+        "contents": [{"role": "user", "parts": [
+            {"inline_data": {"mime_type": "audio/wav", "data": base64(wav)}},
+            {"text": "Transcribe this speech exactly. Reply with the transcript only."}
+        ]}],
+        "generationConfig": {"temperature": 0}
+    });
+    SttRequest {
+        url: format!("{base}/models/{model}:generateContent"),
+        headers: vec![
+            ("x-goog-api-key", key.to_string()),
+            ("Content-Type", "application/json".to_string()),
+        ],
+        body: serde_json::to_vec(&body).unwrap_or_default(),
+    }
+}
+
+/// `{"text": "..."}`: OpenAI, Groq, Cartesia (`{"type":"transcript","text":...}`)
+/// and NVIDIA NIM replies.
+pub fn parse_text_reply(vendor_label: &str, body: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| format!("{vendor_label} sent a reply OpenDive couldn't read."))?;
+    match v["text"].as_str() {
+        Some(t) => Ok(clean_transcript(t)),
+        None => Err(format!("{vendor_label} sent a reply with no transcript.")),
+    }
+}
+
+/// Gemini: the text parts of the first candidate.
+pub fn parse_gemini_reply(body: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| "Google Gemini sent a reply OpenDive couldn't read.".to_string())?;
+    let mut out = String::new();
+    for p in v["candidates"][0]["content"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(t) = p["text"].as_str() {
+            out.push_str(t);
+        }
+    }
+    Ok(clean_transcript(&out))
+}
+
+fn send(label: &str, model: &str, req: &SttRequest) -> Result<String, String> {
+    post_bytes(&req.url, &req.headers, &req.body).map_err(|e| {
+        let (status, rest) = split_http_error(&e);
+        describe_http_error(label, status, rest, model)
+    })
+}
+
+/// A base URL for a vendor `config.rs` doesn't know: env
+/// `OPENDIVE_<VENDOR>_BASE_URL`, then the config's `base_urls`, then `default`.
+/// The second value is true when it was overridden.
+fn stt_base_url(cfg: &Config, vendor: &str, default: &str) -> Result<(String, bool), String> {
+    let env = std::env::var(format!(
+        "OPENDIVE_{}_BASE_URL",
+        vendor.to_uppercase().replace('-', "_")
+    ))
+    .ok()
+    .filter(|s| !s.trim().is_empty());
+    let given = env.or_else(|| cfg.base_urls.get(vendor).cloned());
+    let overridden = given.is_some();
+    let url = given.unwrap_or_else(|| default.to_string());
+    let url = url.trim().trim_end_matches('/').to_string();
+    check_base_url(&url)?;
+    Ok((url, overridden))
+}
+
 pub struct OpenAiStt {
     pub vendor: String,
     pub model: String,
@@ -150,7 +518,7 @@ pub fn multipart(
     mime: &str,
     data: &[u8],
 ) -> Vec<u8> {
-    let mut b = Vec::new();
+    let mut b = Vec::with_capacity(data.len() + 256 + fields.len() * 96);
     for (k, v) in fields {
         b.extend_from_slice(
             format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
@@ -168,41 +536,19 @@ impl Stt for OpenAiStt {
         format!("{}:{}", self.vendor, self.model)
     }
     fn transcribe(&self, samples: &[i16]) -> Result<String, String> {
-        let boundary = format!(
-            "opendive{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(7)
-        );
-        let body = multipart(
-            &boundary,
-            &[("model", &self.model), ("response_format", "json")],
-            "file",
-            "speech.wav",
-            "audio/wav",
-            &wav(samples, RATE),
-        );
-        let mut headers = vec![(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )];
-        match &self.key {
-            Some(k) => headers.push(("Authorization", format!("Bearer {k}"))),
-            None if self.vendor == "openai" => {
-                return Err("no OpenAI API key for speech to text: add it in Settings".into());
-            }
-            None => {}
+        let label = stt_vendor_label(&self.vendor);
+        // Hosted services need a key; a server on this computer may not.
+        if self.key.is_none() && matches!(self.vendor.as_str(), "openai" | "groq" | "openrouter") {
+            return Err(missing_key(&label));
         }
-        let text = post_bytes(
-            &format!("{}/audio/transcriptions", self.base),
-            &headers,
-            &body,
-        )
-        .map_err(|e| format!("speech to text: {e}"))?;
-        let v: Value =
-            serde_json::from_str(&text).map_err(|_| "speech to text: bad reply".to_string())?;
-        Ok(clean_transcript(v["text"].as_str().unwrap_or("")))
+        let req = openai_request(
+            &self.base,
+            &self.model,
+            self.key.as_deref(),
+            &wav(samples, RATE),
+            &boundary(),
+        );
+        parse_text_reply(&label, &send(&label, &self.model, &req)?)
     }
 }
 
@@ -217,35 +563,88 @@ impl Stt for GeminiStt {
         format!("gemini:{}", self.model)
     }
     fn transcribe(&self, samples: &[i16]) -> Result<String, String> {
-        let key = self
-            .key
-            .clone()
-            .ok_or("no Gemini API key for speech to text")?;
-        let body = json!({
-            "contents": [{"role": "user", "parts": [
-                {"inline_data": {"mime_type": "audio/wav", "data": base64(&wav(samples, RATE))}},
-                {"text": "Transcribe this speech exactly. Reply with the transcript only."}
-            ]}],
-            "generationConfig": {"temperature": 0}
-        });
-        let v = post_json(
-            &format!("{}/models/{}:generateContent", self.base, self.model),
-            &[("x-goog-api-key", key)],
-            &body,
-        )
-        .map_err(|e| format!("speech to text: {e}"))?;
-        let mut out = String::new();
-        for p in v["candidates"][0]["content"]["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if let Some(t) = p["text"].as_str() {
-                out.push_str(t);
-            }
-        }
-        Ok(clean_transcript(&out))
+        let label = stt_vendor_label("gemini");
+        let key = self.key.as_deref().ok_or_else(|| missing_key(&label))?;
+        let req = gemini_request(&self.base, &self.model, key, &wav(samples, RATE));
+        parse_gemini_reply(&send(&label, &self.model, &req)?)
     }
+}
+
+pub struct CartesiaStt {
+    pub model: String,
+    pub key: Option<String>,
+    pub base: String,
+}
+
+impl Stt for CartesiaStt {
+    fn name(&self) -> String {
+        format!("cartesia:{}", self.model)
+    }
+    fn transcribe(&self, samples: &[i16]) -> Result<String, String> {
+        let label = stt_vendor_label("cartesia");
+        let key = self.key.as_deref().ok_or_else(|| missing_key(&label))?;
+        let req = cartesia_request(
+            &self.base,
+            &self.model,
+            key,
+            &wav(samples, RATE),
+            &boundary(),
+        );
+        parse_text_reply(&label, &send(&label, &self.model, &req)?)
+    }
+}
+
+pub struct NvidiaStt {
+    /// The model as named in the spec (shown to the person).
+    pub model: String,
+    /// The `model` form field: only for a self-hosted NIM, when one was given.
+    pub send_model: Option<String>,
+    pub key: Option<String>,
+    pub base: String,
+    /// Hosted (build.nvidia.com) needs a key; a self-hosted NIM doesn't check one.
+    pub hosted: bool,
+}
+
+impl Stt for NvidiaStt {
+    fn name(&self) -> String {
+        format!("nvidia:{}", self.model)
+    }
+    fn transcribe(&self, samples: &[i16]) -> Result<String, String> {
+        let label = stt_vendor_label("nvidia");
+        if self.hosted && self.key.is_none() {
+            return Err(missing_key(&label));
+        }
+        let req = nvidia_request(
+            &self.base,
+            self.send_model.as_deref(),
+            self.key.as_deref(),
+            &wav(samples, RATE),
+            &boundary(),
+        );
+        parse_text_reply(&label, &send(&label, &self.model, &req)?)
+    }
+}
+
+/// The NVCF function id for a hosted NVIDIA model: a known model id or
+/// a function id given directly (`nvidia:<uuid>`).
+fn nvidia_function_id(model: &str) -> Option<String> {
+    let norm = model
+        .trim()
+        .trim_start_matches("nvidia/")
+        .replace('_', ".")
+        .to_lowercase();
+    if let Some((_, f)) = NVIDIA_HTTPS_MODELS.iter().find(|(m, _)| *m == norm) {
+        return Some((*f).to_string());
+    }
+    let is_uuid = model.len() == 36
+        && model.chars().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    is_uuid.then(|| model.to_lowercase())
 }
 
 /// Noise a recognizer writes for sounds: [music], (laughs), *cough*, ♪.
@@ -324,16 +723,63 @@ impl Stt for FakeStt {
 
 pub fn get_stt(spec: &str, cfg: &Config) -> Result<Box<dyn Stt>, String> {
     let (vendor, model) = split_spec(spec);
+    let model_or_default = |m: String| {
+        if m.is_empty() {
+            default_stt_model(&vendor).unwrap_or_default().to_string()
+        } else {
+            m
+        }
+    };
     match vendor.as_str() {
         "fake" => Ok(Box::new(FakeStt(model))),
         "gemini" | "google" => Ok(Box::new(GeminiStt {
-            model: if model.is_empty() {
-                "gemini-3.1-flash-lite".into()
-            } else {
-                model
-            },
-            key: cfg.api_key("gemini"),
+            model: model_or_default(model),
+            key: cfg.api_key(stt_key_vendor(&vendor)),
             base: cfg.base_url("gemini")?,
+        })),
+        "groq" => Ok(Box::new(OpenAiStt {
+            model: model_or_default(model),
+            key: cfg.api_key("groq"),
+            base: stt_base_url(cfg, "groq", GROQ_BASE)?.0,
+            vendor,
+        })),
+        "cartesia" => Ok(Box::new(CartesiaStt {
+            model: model_or_default(model),
+            key: cfg.api_key("cartesia"),
+            base: stt_base_url(cfg, "cartesia", CARTESIA_BASE)?.0,
+        })),
+        "nvidia" => {
+            let given = (!model.is_empty()).then(|| model.clone());
+            let model = model_or_default(model);
+            // A self-hosted speech NIM: OPENDIVE_NVIDIA_BASE_URL (or base_urls) set.
+            let (base, overridden) = stt_base_url(cfg, "nvidia", "https://unused.invalid")?;
+            if overridden {
+                return Ok(Box::new(NvidiaStt {
+                    model,
+                    send_model: given,
+                    key: cfg.api_key("nvidia"),
+                    base,
+                    hosted: false,
+                }));
+            }
+            let Some(fid) = nvidia_function_id(&model) else {
+                return Err(format!(
+                    "NVIDIA's hosted speech model '{model}' only works over gRPC, which OpenDive doesn't support yet. Use nvidia:parakeet-tdt-0.6b or another speech vendor."
+                ));
+            };
+            Ok(Box::new(NvidiaStt {
+                model,
+                send_model: None,
+                key: cfg.api_key("nvidia"),
+                base: format!("https://{fid}.invocation.api.nvcf.nvidia.com/v1"),
+                hosted: true,
+            }))
+        }
+        "openai" => Ok(Box::new(OpenAiStt {
+            model: model_or_default(model),
+            key: cfg.api_key("openai"),
+            base: cfg.base_url("openai")?,
+            vendor,
         })),
         _ => Ok(Box::new(OpenAiStt {
             key: cfg.api_key(&vendor),
@@ -419,5 +865,317 @@ mod tests {
             s.starts_with("--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n")
         );
         assert!(s.ends_with("xy\r\n--B--\r\n"));
+    }
+}
+
+#[cfg(test)]
+mod vendor_tests {
+    use super::*;
+
+    fn body_str(r: &SttRequest) -> String {
+        String::from_utf8_lossy(&r.body).into_owned()
+    }
+
+    fn has_field(r: &SttRequest, name: &str, value: &str) -> bool {
+        body_str(r).contains(&format!(
+            "Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        ))
+    }
+
+    #[test]
+    fn openai_and_groq_requests() {
+        let r = openai_request(GROQ_BASE, "whisper-large-v3-turbo", Some("k1"), b"WAV", "B");
+        assert_eq!(r.url, "https://api.groq.com/openai/v1/audio/transcriptions");
+        assert_eq!(r.header("authorization"), Some("Bearer k1"));
+        assert_eq!(
+            r.header("Content-Type"),
+            Some("multipart/form-data; boundary=B")
+        );
+        assert!(has_field(&r, "model", "whisper-large-v3-turbo"));
+        assert!(has_field(&r, "response_format", "json"));
+        assert!(body_str(&r).contains("name=\"file\"; filename=\"speech.wav\""));
+        assert!(body_str(&r).contains("Content-Type: audio/wav\r\n\r\nWAV\r\n--B--"));
+
+        let r = openai_request(
+            "https://api.openai.com/v1",
+            "gpt-transcribe",
+            Some("k"),
+            b"W",
+            "B",
+        );
+        assert_eq!(r.url, "https://api.openai.com/v1/audio/transcriptions");
+        assert!(has_field(&r, "model", "gpt-transcribe"));
+        assert!(!body_str(&r).contains("response_format"));
+
+        // A local server with no key sends no Authorization header.
+        let r = openai_request("http://localhost:8000/v1", "m", None, b"W", "B");
+        assert_eq!(r.header("Authorization"), None);
+    }
+
+    #[test]
+    fn cartesia_request_shape() {
+        let r = cartesia_request(CARTESIA_BASE, "ink-whisper", "ck", b"WAV", "B");
+        assert_eq!(r.url, "https://api.cartesia.ai/stt");
+        assert_eq!(r.header("Authorization"), Some("Bearer ck"));
+        assert_eq!(r.header("Cartesia-Version"), Some(CARTESIA_VERSION));
+        assert!(
+            r.header("Content-Type")
+                .unwrap()
+                .starts_with("multipart/form-data")
+        );
+        assert!(has_field(&r, "model", "ink-whisper"));
+        assert!(body_str(&r).contains("name=\"file\"; filename=\"speech.wav\""));
+    }
+
+    #[test]
+    fn nvidia_request_shape() {
+        let base = "https://2b940e91-a70e-4483-a958-d50408b96589.invocation.api.nvcf.nvidia.com/v1";
+        let r = nvidia_request(base, None, Some("nk"), b"WAV", "B");
+        assert_eq!(
+            r.url,
+            "https://2b940e91-a70e-4483-a958-d50408b96589.invocation.api.nvcf.nvidia.com/v1/audio/transcriptions"
+        );
+        assert_eq!(r.header("Authorization"), Some("Bearer nk"));
+        assert!(has_field(&r, "language", "en-US"));
+        assert!(!body_str(&r).contains("name=\"model\""));
+        let r = nvidia_request("http://localhost:9000/v1", Some("my-asr"), None, b"W", "B");
+        assert!(has_field(&r, "model", "my-asr"));
+        assert_eq!(r.header("Authorization"), None);
+    }
+
+    #[test]
+    fn gemini_request_shape() {
+        let r = gemini_request(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-3.1-flash-lite",
+            "gk",
+            b"WAV",
+        );
+        assert_eq!(
+            r.url,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent"
+        );
+        assert_eq!(r.header("x-goog-api-key"), Some("gk"));
+        assert_eq!(r.header("Content-Type"), Some("application/json"));
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        let part = &v["contents"][0]["parts"][0]["inline_data"];
+        assert_eq!(part["mime_type"], "audio/wav");
+        assert_eq!(part["data"], base64(b"WAV"));
+    }
+
+    #[test]
+    fn parses_replies() {
+        // OpenAI / Groq.
+        assert_eq!(
+            parse_text_reply(
+                "Groq",
+                r#"{"text":" open notepad ","x_groq":{"id":"req_1"}}"#
+            ),
+            Ok("open notepad".to_string())
+        );
+        // Cartesia.
+        assert_eq!(
+            parse_text_reply(
+                "Cartesia",
+                r#"{"type":"transcript","request_id":"r","text":"scroll down","language":"en","duration":1.2}"#
+            ),
+            Ok("scroll down".to_string())
+        );
+        // NVIDIA NIM.
+        assert_eq!(
+            parse_text_reply(
+                "NVIDIA",
+                r#"{"text":"[music] hello","usage":{"type":"duration","seconds":1.0}}"#
+            ),
+            Ok("hello".to_string())
+        );
+        assert!(
+            parse_text_reply("Groq", "not json")
+                .unwrap_err()
+                .contains("Groq")
+        );
+        assert!(
+            parse_text_reply("Groq", "{}")
+                .unwrap_err()
+                .contains("no transcript")
+        );
+        // Gemini.
+        assert_eq!(
+            parse_gemini_reply(
+                r#"{"candidates":[{"content":{"parts":[{"text":"open "},{"text":"mail"}]}}]}"#
+            ),
+            Ok("open mail".to_string())
+        );
+        assert_eq!(parse_gemini_reply("{}"), Ok(String::new()));
+    }
+
+    #[test]
+    fn describes_errors() {
+        let d = describe_http_error;
+        assert_eq!(
+            d(
+                "Groq",
+                Some(401),
+                r#"{"error":{"message":"Invalid API Key"}}"#,
+                "m"
+            ),
+            "Groq rejected the API key (401)."
+        );
+        assert_eq!(
+            d("Cartesia", Some(403), "", "m"),
+            "Cartesia rejected the API key (403)."
+        );
+        assert_eq!(
+            d("Groq", Some(404), "", "whisper-x"),
+            "Groq doesn't know the model 'whisper-x' (404)."
+        );
+        assert_eq!(
+            d(
+                "OpenAI",
+                Some(400),
+                r#"{"error":{"message":"The model `gpt-x` does not exist","code":"model_not_found"}}"#,
+                "gpt-x"
+            ),
+            "OpenAI doesn't know the model 'gpt-x' (400)."
+        );
+        assert_eq!(
+            d(
+                "Groq",
+                None,
+                "network error: Dns Failed: resolve dns name 'api.groq.com:443'",
+                "m"
+            ),
+            "Couldn't reach Groq: Dns Failed: resolve dns name 'api.groq.com:443'"
+        );
+        assert_eq!(d("Groq", None, "", "m"), "Couldn't reach Groq: no response");
+        assert!(d("Groq", Some(429), "", "m").contains("(429)"));
+        assert!(d("NVIDIA", Some(503), "", "m").contains("problem on its side (503)"));
+        assert_eq!(
+            d(
+                "Cartesia",
+                Some(400),
+                r#"{"message":"file is empty"}"#,
+                "ink-whisper"
+            ),
+            "Cartesia returned an error (400): file is empty"
+        );
+        // Keys never show in a message.
+        assert!(!d("OpenAI", Some(400), "bad key sk-abcdefghijklmnop1234", "m").contains("sk-abc"));
+        let long = "x".repeat(500);
+        assert!(d("Groq", None, &long, "m").chars().count() < 160);
+    }
+
+    #[test]
+    fn splits_http_errors() {
+        assert_eq!(split_http_error("HTTP 404: nope"), (Some(404), "nope"));
+        assert_eq!(split_http_error("HTTP 500:"), (Some(500), ""));
+        assert_eq!(
+            split_http_error("network error: timed out"),
+            (None, "network error: timed out")
+        );
+    }
+
+    #[test]
+    fn get_stt_vendors_and_defaults() {
+        let cfg = Config::default();
+        let name = |spec: &str| get_stt(spec, &cfg).map(|s| s.name());
+        assert_eq!(name("openai:"), Ok("openai:gpt-transcribe".into()));
+        assert_eq!(name("openai:whisper-1"), Ok("openai:whisper-1".into()));
+        assert_eq!(name("gemini"), Ok("gemini:gemini-3.1-flash-lite".into()));
+        assert_eq!(name("google:"), Ok("gemini:gemini-3.1-flash-lite".into()));
+        assert_eq!(name("groq:"), Ok("groq:whisper-large-v3-turbo".into()));
+        assert_eq!(
+            name("groq:whisper-large-v3"),
+            Ok("groq:whisper-large-v3".into())
+        );
+        assert_eq!(name("cartesia:"), Ok("cartesia:ink-whisper".into()));
+        assert_eq!(
+            name("Cartesia:ink-whisper"),
+            Ok("cartesia:ink-whisper".into())
+        );
+        assert_eq!(name("nvidia:"), Ok("nvidia:parakeet-tdt-0.6b".into()));
+        assert_eq!(
+            name("nvidia:nvidia/parakeet-tdt-0_6b"),
+            Ok("nvidia:nvidia/parakeet-tdt-0_6b".into())
+        );
+        let e = name("nvidia:whisper-large-v3").unwrap_err();
+        assert!(e.contains("gRPC"), "{e}");
+        assert_eq!(name("fake:hi"), Ok("fake".into()));
+        // Every listed vendor builds with an empty model.
+        for (id, _, default) in STT_VENDORS {
+            assert_eq!(name(&format!("{id}:")), Ok(format!("{id}:{default}")));
+        }
+    }
+
+    #[test]
+    fn nvidia_function_ids() {
+        let fid = "2b940e91-a70e-4483-a958-d50408b96589";
+        assert_eq!(
+            nvidia_function_id("parakeet-tdt-0.6b").as_deref(),
+            Some(fid)
+        );
+        assert_eq!(
+            nvidia_function_id("nvidia/parakeet-tdt-0_6b").as_deref(),
+            Some(fid)
+        );
+        assert_eq!(
+            nvidia_function_id(&fid.to_uppercase()).as_deref(),
+            Some(fid)
+        );
+        assert_eq!(nvidia_function_id("parakeet-tdt-0.6b-v2"), None);
+        assert_eq!(nvidia_function_id("not-a-uuid"), None);
+    }
+
+    #[test]
+    fn missing_keys_say_where_to_add_them() {
+        let samples = [0i16; 160];
+        let groq = OpenAiStt {
+            vendor: "groq".into(),
+            model: "whisper-large-v3-turbo".into(),
+            key: None,
+            base: GROQ_BASE.into(),
+        };
+        assert_eq!(
+            groq.transcribe(&samples),
+            Err("No Groq API key. Add one in Settings > API keys.".into())
+        );
+        let c = CartesiaStt {
+            model: "ink-whisper".into(),
+            key: None,
+            base: CARTESIA_BASE.into(),
+        };
+        assert_eq!(
+            c.transcribe(&samples),
+            Err("No Cartesia API key. Add one in Settings > API keys.".into())
+        );
+        let n = NvidiaStt {
+            model: "parakeet-tdt-0.6b".into(),
+            send_model: None,
+            key: None,
+            base: "https://x.invalid/v1".into(),
+            hosted: true,
+        };
+        assert_eq!(
+            n.transcribe(&samples),
+            Err("No NVIDIA API key. Add one in Settings > API keys.".into())
+        );
+        let g = GeminiStt {
+            model: "gemini-3.1-flash-lite".into(),
+            key: None,
+            base: "https://x.invalid".into(),
+        };
+        assert_eq!(
+            g.transcribe(&samples),
+            Err("No Google Gemini API key. Add one in Settings > API keys.".into())
+        );
+    }
+
+    #[test]
+    fn vendor_labels_and_keys() {
+        assert_eq!(stt_vendor_label("groq"), "Groq");
+        assert_eq!(stt_vendor_label("google"), "Google Gemini");
+        assert_eq!(stt_vendor_label("vllm"), "vLLM");
+        assert_eq!(stt_key_vendor("google"), "gemini");
+        assert_eq!(stt_key_vendor("nvidia"), "nvidia");
     }
 }

@@ -11,12 +11,12 @@ use std::time::Duration;
 use super::audio::Mic;
 use super::computer::WinComputer;
 use super::hook::{self, AGENT_ACTIVE, HookEvent};
+use super::shell;
 use super::tts::Voice;
 use super::ui::{self, MenuState, TrayCmd};
-use super::{creds, shell};
 use crate::audio::{RATE, get_stt};
 use crate::brain::{Agent, RunResult, Signals, Ui};
-use crate::config::{Config, Mode, data_dir, split_spec};
+use crate::config::{Config, Mode, data_dir};
 use crate::decide::get_decider;
 use crate::live::run_live;
 use crate::providers::get_provider;
@@ -27,6 +27,7 @@ enum Event {
     Request(String),
     Done(RunResult),
     LiveEnded,
+    KeySaved(String),
 }
 
 /// Status on the overlay, replies spoken, confirmations in a Yes/No box.
@@ -112,7 +113,17 @@ impl App {
             self.ui.print("Live mode is on; just say it.");
             return;
         }
+        if let Some(e) = self.cfg.missing_key() {
+            self.ui.print(&e);
+            return;
+        }
+        if self.cfg.mode == Mode::DryRun {
+            self.ui.print(
+                "Dry run: OpenDive shows what it would do but won't click or type. Pick Drive in the tray menu to let it act.",
+            );
+        }
         self.busy = true;
+        ui::overlay_working(true);
         self.signals.reset();
         let cfg = self.cfg.clone();
         let ui: Arc<dyn Ui> = self.ui.clone();
@@ -234,31 +245,22 @@ impl App {
     }
 
     fn set_key(&self) {
-        let ui = self.ui.clone();
-        let vendor_default = split_spec(&self.cfg.provider).0;
-        std::thread::spawn(move || {
-            let Some(vendor) = ui::input_box(
-                "OpenDive: API key",
-                &format!(
-                    "Which service? (openai, anthropic, gemini, openrouter). Now using: {vendor_default}"
-                ),
-                false,
-            ) else {
-                return;
-            };
-            let vendor = crate::config::key_vendor(&vendor.to_lowercase()).to_string();
-            let Some(key) = ui::input_box(
-                "OpenDive: API key",
-                &format!("Paste your {vendor} API key. It is kept in Windows Credential Manager."),
-                true,
-            ) else {
-                return;
-            };
-            match creds::write(&vendor, &key) {
-                Ok(()) => ui.print(&format!("Saved the {vendor} key in Credential Manager.")),
-                Err(e) => ui.print(&format!("Could not save the key: {e}")),
-            }
-        });
+        let events = self.events.clone();
+        super::settings::open_settings(Box::new(move |vendor: &str| {
+            let _ = events.send(Event::KeySaved(vendor.to_string()));
+        }));
+    }
+
+    /// After a key is saved, move the planner and speech to text onto a
+    /// service that has a key, so a new key works at once.
+    fn key_saved(&mut self, vendor: &str) {
+        let notes = self.cfg.auto_pick();
+        if notes.is_empty() {
+            self.ui.print(&format!("Saved the {vendor} key."));
+        } else {
+            self.ui.print(&notes.join(" "));
+            self.save();
+        }
     }
 
     fn onboard(&mut self) {
@@ -274,9 +276,11 @@ impl App {
              Switch to Drive in the tray menu when you're ready.\n\n\
              Screenshots of your screen and your request go to the model service you choose.",
         );
-        let vendor = split_spec(&self.cfg.provider).0;
-        if self.cfg.api_key(&vendor).is_none()
-            && ui::yes_no("OpenDive", &format!("Set your {vendor} API key now?"))
+        if self.cfg.missing_key().is_some()
+            && ui::yes_no(
+                "OpenDive",
+                "Add an API key now? You can test it in the same window.",
+            )
         {
             let _ = self.events.send(Event::Tray(TrayCmd::SetKey));
         }
@@ -286,8 +290,12 @@ impl App {
 }
 
 /// Run the tray app until Quit. Returns the process exit code.
-pub fn run(cfg: Config) -> i32 {
+pub fn run(mut cfg: Config) -> i32 {
     super::dpi_aware();
+    let picked = cfg.auto_pick();
+    if !picked.is_empty() {
+        let _ = cfg.save();
+    }
     let (tx, rx) = channel::<Event>();
     let signals = Signals::default();
 
@@ -326,7 +334,15 @@ pub fn run(cfg: Config) -> i32 {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         app.onboard();
-        app.ui.print("OpenDive is ready. Ctrl+Space to talk.");
+        if !picked.is_empty() {
+            app.ui.print(&picked.join(" "));
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        app.ui.print(&match (app.cfg.missing_key(), app.cfg.mode) {
+            (Some(e), _) => e,
+            (None, Mode::DryRun) => "OpenDive is ready in Dry run: it shows but won't click. Pick Drive in the tray menu to let it act.".to_string(),
+            _ => "OpenDive is ready. Ctrl+Space to talk.".to_string(),
+        });
         if !hook_ok {
             app.ui.print("Windows refused the keyboard hook: Ctrl+Space and Esc twice won't work, and I won't act. Restart OpenDive.");
         }
@@ -338,6 +354,7 @@ pub fn run(cfg: Config) -> i32 {
                 }
                 Event::Done(r) => {
                     app.busy = false;
+                    ui::overlay_working(false);
                     let line = if r.summary.is_empty() {
                         r.status.clone()
                     } else {
@@ -395,6 +412,7 @@ pub fn run(cfg: Config) -> i32 {
                     });
                 }
                 Event::Tray(TrayCmd::SetKey) => app.set_key(),
+                Event::KeySaved(v) => app.key_saved(&v),
                 Event::Tray(TrayCmd::OpenSettings) => {
                     if !Config::path().exists() {
                         app.save();

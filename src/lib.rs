@@ -10,6 +10,7 @@ pub mod elements;
 pub mod http;
 pub mod image;
 pub mod instant;
+pub mod keycheck;
 pub mod keys;
 pub mod live;
 pub mod mcp;
@@ -18,5 +19,6 @@ pub mod providers;
 pub mod replay;
 pub mod safety;
 pub mod tasks;
+pub mod theme;
 #[cfg(windows)]
 pub mod win;

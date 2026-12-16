@@ -586,10 +586,7 @@ impl Compatible {
         // OpenRouter uses this same chat body and must not receive the field.
         let effort = reasoning_effort.trim();
         if !effort.is_empty()
-            && matches!(
-                vendor,
-                "ollama" | "lmstudio" | "vllm" | "openai-compatible"
-            )
+            && matches!(vendor, "ollama" | "lmstudio" | "vllm" | "openai-compatible")
         {
             body["reasoning_effort"] = json!(effort);
         }

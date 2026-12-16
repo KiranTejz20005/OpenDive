@@ -35,7 +35,8 @@ done \"summary\"            (the whole task is complete)
 How to work:
 - Start with the single most useful command immediately; speed matters.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
-- You can draw. To draw in an app (a canvas, paint program, whiteboard, diagram or signature box), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke; for a curve or a freehand shape write hold mouse left, then move X Y along the path (one point per line, close enough together to follow the shape), then release mouse. A drawing may take more than 6 lines in one turn. Never reply that you cannot draw.
+- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke; for a curve or a freehand shape write hold mouse left, then move X Y along the path (one point per line, close enough together to follow the shape), then release mouse. A drawing may take more than 6 lines in one turn, but at most 12 lines, 6 strokes and 40 move points in one stroke: lines past that are skipped, so finish a bigger drawing next turn. Never reply that you cannot draw.
+- Never draw a signature or initials, in a signature box or anywhere else: that signs for the user. Do it only after the user explicitly confirms they want you to sign for them; until then, ask with say \"...\" and stop.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
@@ -228,6 +229,13 @@ mod tests {
         );
         assert!(p.contains("OpenDive") && !p.contains("Freefall"));
         assert!(p.contains("You can draw") && p.contains("Never reply that you cannot draw"));
+        // Drawing never makes a signature, and the limits named match the code.
+        assert!(p.contains("Never draw a signature") && !p.contains("signature box), use"));
+        assert!(p.contains(&format!(
+            "{} strokes and {} move points",
+            crate::commands::MAX_STROKES_PER_TURN,
+            crate::commands::MAX_STROKE_POINTS
+        )));
         assert!(p.contains("mailto:user@example.com") && p.contains("encode spaces as %20"));
         assert!(p.contains("command words above in English"));
         assert!(system_prompt(Space::Pixels, false, true).contains("Guide mode"));

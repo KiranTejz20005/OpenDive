@@ -212,7 +212,12 @@ fn doctor(cfg: &Config) -> i32 {
             // The doctor command pings. Unit tests compile this file with
             // cfg(test) and must not open a socket.
             #[cfg(not(test))]
-            model_ping(p.as_ref());
+            if !model_ping(p.as_ref()) {
+                println!(
+                    "Fix: check the model ping above for {}. Verify the model name, the key and your access to it.",
+                    p.name()
+                );
+            }
         }
         Err(e) => println!("Provider problem: {e}"),
     }
@@ -220,25 +225,27 @@ fn doctor(cfg: &Config) -> i32 {
 }
 
 /// One short reply from the configured text model. Failures are redacted.
+/// True when the model answered with some text.
 #[cfg(not(test))]
-fn model_ping(p: &dyn opendive::providers::Provider) {
+fn model_ping(p: &dyn opendive::providers::Provider) -> bool {
     use opendive::config::redact;
-    use opendive::providers::{Message, Provider};
-    match p.complete(
-        &[Message::user("Reply with the single word: ok")],
-        &[],
-        20,
-    ) {
+    use opendive::providers::Message;
+    match p.complete(&[Message::user("Reply with the single word: ok")], &[], 20) {
         Ok(text) => {
             let reply = text.trim();
             if reply.is_empty() {
                 println!("Model ping: FAIL no text returned within the 20-token ping limit");
+                false
             } else {
                 let shown: String = redact(reply).chars().take(20).collect();
                 println!("Model ping: ok {shown}");
+                true
             }
         }
-        Err(e) => println!("Model ping: FAIL {}", redact(&e)),
+        Err(e) => {
+            println!("Model ping: FAIL {}", redact(&e));
+            false
+        }
     }
 }
 

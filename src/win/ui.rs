@@ -5,13 +5,15 @@
 //! light or dark like Windows.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
@@ -20,12 +22,12 @@ use windows::Win32::Graphics::Gdi::{
     ScreenToClient, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETPASSWORDCHAR, ODS_FOCUS, ODS_SELECTED,
+    DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETPASSWORDCHAR, EM_SETSEL, ODS_FOCUS, ODS_SELECTED,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, SetFocus, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-    VK_RIGHT,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -33,6 +35,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
+use super::hook::AGENT_ACTIVE;
 use super::paint::{self, Obj, Weight};
 use super::{from_wide, wide};
 use crate::config::{Mode, PRESETS};
@@ -127,10 +130,10 @@ const WM_REDRAW: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_NOTCH: u32 = WM_APP + 3;
 const WM_NOTCH_FOCUS: u32 = WM_APP + 4;
+/// The notch was activated without asking for it: give the keyboard back.
+const WM_NOTCH_GIVE_BACK: u32 = WM_APP + 5;
 /// Fades an idle status line after `theme::status_hold_ms`.
 const HIDE_TIMER: usize = 1;
-/// Blinks the command-bar caret.
-const CARET_TIMER: usize = 2;
 const NOTCH_HINT: &str = "Tell OpenDive what to do\u{2026}";
 const NOTCH_MAX_CHARS: usize = 2000;
 
@@ -547,33 +550,76 @@ fn create_overlay() {
 //
 // A pill only as big as what it draws, keyed with COLOR_KEY like the
 // overlay. It is topmost and a tool window, and left out of screenshots.
-// It is not WS_EX_TRANSPARENT (it takes clicks) and not WS_EX_NOACTIVATE
-// (the command bar takes the keyboard).
+// It takes clicks (not WS_EX_TRANSPARENT), except while a run acts: then the
+// agent's own clicks near the top of the screen reach the app under it. A
+// click activates it only when it opens the command bar (WM_MOUSEACTIVATE),
+// and closing the bar hands the keyboard back to the window that had it, so
+// the agent never types into the notch. The bar's text is a borderless EDIT,
+// so paste, selection and IME work as anywhere else in Windows.
 
 struct NotchState {
     expanded: bool,
-    text: String,
-    /// Caret, in characters.
-    caret: usize,
-    lead: Option<u16>,
     provider: String,
     first_action: String,
-    caret_on: bool,
     saw_listen: bool,
     saw_work: bool,
 }
 
 static NOTCH: Mutex<NotchState> = Mutex::new(NotchState {
     expanded: false,
-    text: String::new(),
-    caret: 0,
-    lead: None,
     provider: String::new(),
     first_action: String::new(),
-    caret_on: false,
     saw_listen: false,
     saw_work: false,
 });
+/// The command bar's EDIT, a child of the notch.
+static NOTCH_EDIT: AtomicIsize = AtomicIsize::new(0);
+/// The EDIT's own window procedure, which `notch_edit_proc` wraps.
+static NOTCH_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+/// The window that had the keyboard before the command bar took it.
+static NOTCH_PREV_FG: AtomicIsize = AtomicIsize::new(0);
+/// Set while the notch activates itself on purpose (a click that opens the
+/// bar, a popup menu); any other activation is handed straight back.
+static NOTCH_SELF_ACTIVATE: AtomicBool = AtomicBool::new(false);
+/// Set while a popup menu of the notch is open: it needs the notch to stay
+/// the foreground window, or it closes.
+static NOTCH_IN_MENU: AtomicBool = AtomicBool::new(false);
+/// The bar's fill behind the EDIT's text; lives as long as the process.
+static NOTCH_FILL_BRUSH: AtomicIsize = AtomicIsize::new(0);
+
+const ID_NOTCH_EDIT: i32 = 400;
+const EM_SETMARGINS_MSG: u32 = 0x00D3;
+const EC_LEFT_RIGHT: usize = 0x0001 | 0x0002;
+
+/// A notch font's pixel size, whether it is medium, and whether it is Geist.
+type FontKey = (i32, bool, bool);
+
+thread_local! {
+    /// Fonts the notch draws with, by (px, medium, geist). The notch only
+    /// paints on the UI thread. Rc: a font evicted while it is selected
+    /// lives until its last user drops it.
+    static NOTCH_FONTS: RefCell<Vec<(FontKey, Rc<Obj>)>> =
+        const { RefCell::new(Vec::new()) };
+    /// The EDIT's current font.
+    static NOTCH_EDIT_FONT: RefCell<Option<Rc<Obj>>> = const { RefCell::new(None) };
+}
+
+/// A notch font, made once per size instead of on every paint.
+fn notch_font(px: i32, weight: Weight, geist: bool) -> Rc<Obj> {
+    let key = (px, matches!(weight, Weight::Medium), geist);
+    NOTCH_FONTS.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some((_, f)) = v.iter().find(|(k, _)| *k == key) {
+            return f.clone();
+        }
+        if v.len() >= 12 {
+            v.remove(0);
+        }
+        let f = Rc::new(paint::font(px, weight, geist));
+        v.push((key, f.clone()));
+        f
+    })
+}
 
 struct Geom {
     mode: NotchMode,
@@ -586,11 +632,10 @@ struct Geom {
     chevron: RECT,
     caption_rc: RECT,
     body: String,
-    placeholder: bool,
     model_name: String,
     caption: String,
-    caret: usize,
-    caret_on: bool,
+    /// A request is running or the agent is acting.
+    busy: bool,
 }
 
 fn post_notch(msg: u32) {
@@ -618,6 +663,11 @@ fn raise_notch() {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
         );
     }
+}
+
+fn notch_edit() -> Option<HWND> {
+    let h = NOTCH_EDIT.load(Ordering::SeqCst);
+    (h != 0).then_some(HWND(h as *mut _))
 }
 
 /// Open the command bar and focus it. Safe to call from any thread.
@@ -668,68 +718,6 @@ fn flat_line(s: &str) -> String {
     s.trim().replace(['\r', '\n'], " ")
 }
 
-fn caret_byte(text: &str, caret: usize) -> usize {
-    text.char_indices()
-        .nth(caret)
-        .map(|(i, _)| i)
-        .unwrap_or(text.len())
-}
-
-fn insert_char(n: &mut NotchState, ch: char) {
-    if ch.is_control() || n.text.chars().count() >= NOTCH_MAX_CHARS {
-        return;
-    }
-    let i = caret_byte(&n.text, n.caret);
-    n.text.insert(i, ch);
-    n.caret += 1;
-    n.caret_on = true;
-}
-
-fn push_utf16(n: &mut NotchState, u: u16) {
-    if (0xD800..=0xDBFF).contains(&u) {
-        n.lead = Some(u);
-        return;
-    }
-    let ch = if let Some(lead) = n.lead.take() {
-        if (0xDC00..=0xDFFF).contains(&u) {
-            char::from_u32(0x10000 + (((lead as u32 - 0xD800) << 10) | (u as u32 - 0xDC00)))
-        } else {
-            char::from_u32(u as u32)
-        }
-    } else if (0xDC00..=0xDFFF).contains(&u) {
-        None
-    } else {
-        char::from_u32(u as u32)
-    };
-    if let Some(ch) = ch {
-        insert_char(n, ch);
-    }
-}
-
-fn backspace(n: &mut NotchState) {
-    if n.caret == 0 {
-        return;
-    }
-    n.caret -= 1;
-    let i = caret_byte(&n.text, n.caret);
-    n.text.remove(i);
-    n.caret_on = true;
-}
-
-fn delete_forward(n: &mut NotchState) {
-    let i = caret_byte(&n.text, n.caret);
-    if i >= n.text.len() {
-        return;
-    }
-    n.text.remove(i);
-    n.caret_on = true;
-}
-
-fn move_caret(n: &mut NotchState, caret: usize) {
-    n.caret = caret.min(n.text.chars().count());
-    n.caret_on = true;
-}
-
 fn notch_origin(w: i32) -> (i32, i32) {
     let work = paint::work_area_at(None);
     let y = work.top + scale(6, paint::dpi_at(None));
@@ -739,23 +727,13 @@ fn notch_origin(w: i32) -> (i32, i32) {
 
 fn geom(hwnd: HWND) -> Geom {
     let (status, listening, working) = overlay_flags();
-    let Some(snap) = (|| {
-        let Ok(mut n) = NOTCH.lock() else {
-            return None;
-        };
+    let busy = working || AGENT_ACTIVE.load(Ordering::SeqCst);
+    let Some((expanded, provider, first_action)) = NOTCH.lock().ok().map(|mut n| {
         note_activity(&mut n, listening, working);
-        Some((
-            n.expanded,
-            n.text.clone(),
-            n.caret,
-            n.provider.clone(),
-            n.first_action.clone(),
-            n.caret_on,
-        ))
-    })() else {
+        (n.expanded, n.provider.clone(), n.first_action.clone())
+    }) else {
         return rest_geom();
     };
-    let (expanded, text, caret, provider, first_action, caret_on) = snap;
     let mode = theme::notch_mode(expanded, listening, working, !status.is_empty());
     let dpi = paint::dpi_at(None);
     let px = |v| scale(v, dpi);
@@ -777,9 +755,11 @@ fn geom(hwnd: HWND) -> Geom {
                 line
             }
         }
-        _ => text.clone(),
+        // The bar's text is the EDIT's; nothing to draw for Rest.
+        NotchMode::Bar | NotchMode::Rest => String::new(),
     };
-    let (model_w, work_w, cap_w) = measure_notch(hwnd, px(12), px(13), px(10), &model_name, &body, &caption);
+    let (model_w, work_w, cap_w) =
+        measure_notch(hwnd, px(12), px(13), px(10), &model_name, &body, &caption);
     let (w, h) = match mode {
         NotchMode::Rest => (px(theme::NOTCH_REST_W), px(theme::NOTCH_REST_H)),
         NotchMode::Listen => (px(theme::NOTCH_LISTEN_W), px(theme::NOTCH_LISTEN_H)),
@@ -864,11 +844,9 @@ fn geom(hwnd: HWND) -> Geom {
         chevron,
         caption_rc,
         body,
-        placeholder: mode == NotchMode::Bar && text.is_empty(),
         model_name,
         caption,
-        caret: caret.min(text.chars().count()),
-        caret_on,
+        busy,
     }
 }
 
@@ -893,11 +871,9 @@ fn rest_geom() -> Geom {
         chevron: RECT::default(),
         caption_rc: RECT::default(),
         body: String::new(),
-        placeholder: false,
         model_name: String::new(),
         caption: String::new(),
-        caret: 0,
-        caret_on: false,
+        busy: AGENT_ACTIVE.load(Ordering::SeqCst),
     }
 }
 
@@ -915,66 +891,28 @@ fn measure_notch(
         if dc.is_invalid() {
             return (model_px * 8, body_px * 8, cap_px * 12);
         }
-        let model_w = {
-            let f = paint::font(model_px, Weight::Medium, geist_covers(model));
+        let measure = |px: i32, weight: Weight, s: &str| {
+            if s.is_empty() {
+                return 0;
+            }
+            let f = notch_font(px, weight, geist_covers(s));
             let _s = paint::select(dc, f.0);
-            paint::measure(dc, model, 0, DT_SINGLELINE).0
+            paint::measure(dc, s, 0, DT_SINGLELINE).0
         };
-        let body_w = {
-            let f = paint::font(body_px, Weight::Medium, geist_covers(body));
-            let _s = paint::select(dc, f.0);
-            paint::measure(dc, body, 0, DT_SINGLELINE).0
-        };
+        let model_w = measure(model_px, Weight::Medium, model);
+        let body_w = measure(body_px, Weight::Medium, body);
         let cap_w = if caption.is_empty() {
             0
         } else {
-            let f = paint::font(cap_px, Weight::Regular, geist_covers(caption));
-            let _s = paint::select(dc, f.0);
-            paint::measure(dc, caption, 0, DT_SINGLELINE).0 + cap_px * 2
+            measure(cap_px, Weight::Regular, caption) + cap_px * 2
         };
         ReleaseDC(Some(hwnd), dc);
         (model_w, body_w, cap_w)
     }
 }
 
-/// The slice of `chars` that fits in `max_w` and still contains `caret`.
-fn fit_slice(chars: &[char], caret: usize, max_w: i32, measure: &mut dyn FnMut(&str) -> i32) -> (usize, usize) {
-    let n = chars.len();
-    if n == 0 || max_w <= 0 {
-        return (0, 0);
-    }
-    let caret = caret.min(n);
-    let all: String = chars.iter().collect();
-    if measure(&all) <= max_w {
-        return (0, n);
-    }
-    let mut lo = caret;
-    let mut hi = caret;
-    loop {
-        let mut grew = false;
-        if hi < n {
-            let s: String = chars[lo..hi + 1].iter().collect();
-            if measure(&s) <= max_w {
-                hi += 1;
-                grew = true;
-            }
-        }
-        if lo > 0 {
-            let s: String = chars[lo - 1..hi].iter().collect();
-            if measure(&s) <= max_w {
-                lo -= 1;
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    (lo, hi)
-}
-
 fn draw_spark(hdc: HDC, r: RECT, dpi: u32) {
-    let f = paint::font(scale(16, dpi), Weight::Medium, true);
+    let f = notch_font(scale(16, dpi), Weight::Medium, true);
     let _f = paint::select(hdc, f.0);
     paint::text(
         hdc,
@@ -1027,23 +965,6 @@ fn draw_chevron(hdc: HDC, r: RECT, dpi: u32) {
     }
 }
 
-fn draw_caret(hdc: HDC, text_rc: RECT, x: i32, dpi: u32) {
-    let h = paint::line_height(hdc).min((text_rc.bottom - text_rc.top - scale(10, dpi)).max(2));
-    let mid = (text_rc.top + text_rc.bottom) / 2;
-    let w = scale(1, dpi).max(1);
-    let left = x.min(text_rc.right - w).max(text_rc.left);
-    let r = RECT {
-        left,
-        top: mid - h / 2,
-        right: left + w,
-        bottom: mid + h / 2,
-    };
-    let b = paint::brush(theme::NOTCH_TEXT);
-    unsafe {
-        FillRect(hdc, &r, HBRUSH(b.0.0));
-    }
-}
-
 fn paint_notch(hwnd: HWND) {
     let g = geom(hwnd);
     let dpi = paint::dpi_at(None);
@@ -1061,7 +982,7 @@ fn paint_notch(hwnd: HWND) {
         match g.mode {
             NotchMode::Rest => {}
             NotchMode::Listen | NotchMode::Work => {
-                let f = paint::font(px(13), Weight::Medium, geist_covers(&g.body));
+                let f = notch_font(px(13), Weight::Medium, geist_covers(&g.body));
                 let _f = paint::select(hdc, f.0);
                 paint::text(hdc, g.text, &g.body, theme::NOTCH_TEXT, ONE_LINE);
             }
@@ -1074,42 +995,21 @@ fn paint_notch(hwnd: HWND) {
                         right: g.chevron.left - px(4),
                         bottom: g.model.bottom,
                     };
-                    let f = paint::font(px(12), Weight::Medium, geist_covers(&g.model_name));
+                    let f = notch_font(px(12), Weight::Medium, geist_covers(&g.model_name));
                     let _f = paint::select(hdc, f.0);
                     paint::text(hdc, label_rc, &g.model_name, theme::NOTCH_TEXT, ONE_LINE);
                 }
                 draw_chevron(hdc, g.chevron, dpi);
-                let shown = if g.placeholder { NOTCH_HINT } else { g.body.as_str() };
-                let ink = if g.placeholder {
-                    theme::NOTCH_PLACEHOLDER
-                } else {
-                    theme::NOTCH_TEXT
-                };
-                let f = paint::font(px(14), Weight::Regular, geist_covers(shown));
-                let _f = paint::select(hdc, f.0);
-                if g.placeholder {
-                    paint::text(hdc, g.text, NOTCH_HINT, ink, ONE_LINE);
-                    if g.caret_on && GetFocus() == hwnd {
-                        draw_caret(hdc, g.text, g.text.left, dpi);
-                    }
-                } else {
-                    let chars: Vec<char> = g.body.chars().collect();
-                    let max_w = (g.text.right - g.text.left).max(1);
-                    let mut measure = |s: &str| paint::measure(hdc, s, 0, DT_SINGLELINE).0;
-                    let (lo, hi) = fit_slice(&chars, g.caret, max_w, &mut measure);
-                    let vis: String = chars[lo..hi].iter().collect();
-                    paint::text(hdc, g.text, &vis, ink, ONE_LINE);
-                    if g.caret_on && GetFocus() == hwnd {
-                        let end = g.caret.min(hi);
-                        let prefix: String = chars[lo..end].iter().collect();
-                        let x = g.text.left + paint::measure(hdc, &prefix, 0, DT_SINGLELINE).0;
-                        draw_caret(hdc, g.text, x, dpi);
-                    }
+                if notch_edit().is_none() {
+                    // No EDIT (it could not be made): show at least the hint.
+                    let f = notch_font(px(14), Weight::Regular, true);
+                    let _f = paint::select(hdc, f.0);
+                    paint::text(hdc, g.text, NOTCH_HINT, theme::NOTCH_PLACEHOLDER, ONE_LINE);
                 }
             }
         }
         if g.caption_rc.bottom > g.caption_rc.top && !g.caption.is_empty() {
-            let f = paint::font(px(10), Weight::Regular, geist_covers(&g.caption));
+            let f = notch_font(px(10), Weight::Regular, geist_covers(&g.caption));
             let _f = paint::select(hdc, f.0);
             let tw = paint::measure(hdc, &g.caption, 0, DT_SINGLELINE).0;
             let pad = px(6);
@@ -1134,9 +1034,183 @@ fn paint_notch(hwnd: HWND) {
     }
 }
 
+/// Whether `h` belongs to OpenDive itself (the notch, tray, a box).
+fn is_ours(h: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
+/// An ordinary app window the keyboard can go back to: there, shown, not
+/// minimized, titled, not a tool window, not cloaked, not the taskbar, not ours.
+fn app_window(h: HWND) -> bool {
+    unsafe {
+        if h.is_invalid()
+            || !IsWindow(Some(h)).as_bool()
+            || !IsWindowVisible(h).as_bool()
+            || IsIconic(h).as_bool()
+            || is_ours(h)
+            || GetWindowTextLengthW(h) == 0
+        {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 || cloaked(h) {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(h, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n.min(class.len())]);
+        class != "Shell_TrayWnd" && class != "Shell_SecondaryTrayWnd"
+    }
+}
+
+fn cloaked(h: HWND) -> bool {
+    let mut v = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            h,
+            DWMWA_CLOAKED,
+            (&mut v as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && v != 0
+    }
+}
+
+/// The front-most ordinary app window, for when the window the bar took the
+/// keyboard from is gone or was not an app (the taskbar, our tray).
+fn next_app_window() -> Option<HWND> {
+    unsafe {
+        let mut h = GetTopWindow(None).ok()?;
+        for _ in 0..1024 {
+            if app_window(h) {
+                return Some(h);
+            }
+            h = GetWindow(h, GW_HWNDNEXT).ok()?;
+        }
+        None
+    }
+}
+
+/// Note the window that has the keyboard before the notch takes it. Only an
+/// app window counts (not the taskbar after a tray click, not our tray after
+/// its menu); otherwise the front-most app gets it back.
+fn remember_foreground(hwnd: HWND) {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg == hwnd {
+        return;
+    }
+    let keep = if app_window(fg) { fg.0 as isize } else { 0 };
+    NOTCH_PREV_FG.store(keep, Ordering::SeqCst);
+}
+
+/// If the notch has the keyboard, give it back to the app that had it, so
+/// a request runs (and types) in that app and not in the notch.
+fn give_back_keyboard(hwnd: HWND) {
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return;
+        }
+        // Never leave the focus in a hidden EDIT, even if nothing takes it.
+        if let Some(edit) = notch_edit()
+            && GetFocus() == edit
+        {
+            let _ = SetFocus(Some(hwnd));
+        }
+        let prev = HWND(NOTCH_PREV_FG.swap(0, Ordering::SeqCst) as *mut _);
+        let target = if app_window(prev) {
+            Some(prev)
+        } else {
+            next_app_window()
+        };
+        if let Some(t) = target {
+            let _ = SetForegroundWindow(t);
+        }
+    }
+}
+
+/// Clicks go through the notch to the app under it while `on`.
+fn set_click_through(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let t = WS_EX_TRANSPARENT.0 as isize;
+        let want = if on { ex | t } else { ex & !t };
+        if want != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+        }
+    }
+}
+
+/// Show the EDIT over the bar's text area, or hide it outside the bar.
+fn place_edit(g: &Geom) {
+    let Some(edit) = notch_edit() else {
+        return;
+    };
+    unsafe {
+        if g.mode != NotchMode::Bar {
+            let _ = ShowWindow(edit, SW_HIDE);
+            return;
+        }
+        let font = notch_font(scale(14, paint::dpi_at(None)), Weight::Regular, true);
+        let same =
+            NOTCH_EDIT_FONT.with(|c| c.borrow().as_ref().is_some_and(|f| Rc::ptr_eq(f, &font)));
+        if !same {
+            SendMessageW(
+                edit,
+                WM_SETFONT,
+                Some(WPARAM(font.0.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                edit,
+                EM_SETMARGINS_MSG,
+                Some(WPARAM(EC_LEFT_RIGHT)),
+                Some(LPARAM(0)),
+            );
+            // The old font is let go only once the EDIT stopped using it.
+            let old = NOTCH_EDIT_FONT.with(|c| c.borrow_mut().replace(font.clone()));
+            drop(old);
+        }
+        let line = {
+            let dc = GetDC(Some(edit));
+            if dc.is_invalid() {
+                scale(18, paint::dpi_at(None))
+            } else {
+                let h = {
+                    let _s = paint::select(dc, font.0);
+                    paint::line_height(dc)
+                };
+                ReleaseDC(Some(edit), dc);
+                h
+            }
+        };
+        let r = g.text;
+        let eh = line.clamp(1, (r.bottom - r.top).max(1));
+        let top = (r.top + r.bottom - eh) / 2;
+        let _ = SetWindowPos(
+            edit,
+            None,
+            r.left,
+            top,
+            (r.right - r.left).max(1),
+            eh,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
 fn place_notch(hwnd: HWND, activate: bool) {
     let g = geom(hwnd);
     let (x, y) = notch_origin(g.size.0);
+    // While a run acts, the agent's clicks must reach the app under the pill.
+    set_click_through(hwnd, g.busy && g.mode != NotchMode::Bar);
+    if g.mode != NotchMode::Bar && !NOTCH_IN_MENU.load(Ordering::SeqCst) {
+        give_back_keyboard(hwnd);
+    }
     let flags = if activate {
         SWP_SHOWWINDOW
     } else {
@@ -1152,139 +1226,151 @@ fn place_notch(hwnd: HWND, activate: bool) {
             g.size.1.max(1),
             flags,
         );
-        if g.mode != NotchMode::Bar {
-            let _ = KillTimer(Some(hwnd), CARET_TIMER);
-        }
-        let _ = InvalidateRect(Some(hwnd), None, true);
     }
-}
-
-fn redraw_notch(hwnd: HWND) {
+    place_edit(&g);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, true);
     }
 }
 
+fn edit_text(edit: HWND) -> String {
+    unsafe {
+        let n = GetWindowTextLengthW(edit).max(0) as usize;
+        if n == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; n + 1];
+        GetWindowTextW(edit, &mut buf);
+        from_wide(&buf)
+    }
+}
+
+fn notch_expanded() -> bool {
+    NOTCH.lock().ok().map(|n| n.expanded).unwrap_or(false)
+}
+
 fn begin_edit(hwnd: HWND) {
+    remember_foreground(hwnd);
     let (_, listening, working) = overlay_flags();
     if let Ok(mut n) = NOTCH.lock() {
         n.saw_listen = listening;
         n.saw_work = working;
         n.expanded = true;
-        n.caret = n.text.chars().count();
-        n.caret_on = true;
-        n.lead = None;
     }
     place_notch(hwnd, true);
     unsafe {
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-        SetTimer(Some(hwnd), CARET_TIMER, 530, None);
+        if let Some(edit) = notch_edit() {
+            let _ = SetFocus(Some(edit));
+            let n = GetWindowTextLengthW(edit).max(0) as usize;
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+        }
     }
 }
 
 fn collapse_notch(hwnd: HWND) {
     if let Ok(mut n) = NOTCH.lock() {
         n.expanded = false;
-        n.caret_on = false;
-        n.lead = None;
-    }
-    unsafe {
-        let _ = KillTimer(Some(hwnd), CARET_TIMER);
     }
     place_notch(hwnd, false);
 }
 
 fn submit_notch(hwnd: HWND) {
-    let text = {
-        let Ok(mut n) = NOTCH.lock() else {
-            return;
-        };
-        if !n.expanded {
-            return;
-        }
-        let t = n.text.trim().to_string();
-        if t.is_empty() {
-            return;
-        }
-        n.text.clear();
-        n.caret = 0;
-        n.lead = None;
-        t
+    if !notch_expanded() {
+        return;
+    }
+    let Some(edit) = notch_edit() else {
+        return;
     };
+    let text = flat_line(&edit_text(edit));
+    if text.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowTextW(edit, PCWSTR::null());
+    }
+    // Collapsing hands the keyboard back first, so the run acts in that app.
     collapse_notch(hwnd);
     send(TrayCmd::Submit(text));
 }
 
-fn on_notch_key(hwnd: HWND, key: u16) {
-    if key == VK_ESCAPE.0 {
-        let busy = overlay_flags().2;
-        collapse_notch(hwnd);
-        if busy {
-            send(TrayCmd::Stop);
-        }
-        return;
-    }
-    let open = NOTCH.lock().ok().map(|n| n.expanded).unwrap_or(false);
-    if !open {
-        return;
-    }
-    if key == VK_RETURN.0 {
-        submit_notch(hwnd);
-        return;
-    }
-    let mut changed = false;
-    if let Ok(mut n) = NOTCH.lock() {
-        let count = n.text.chars().count();
-        if key == VK_BACK.0 {
-            backspace(&mut n);
-            changed = true;
-        } else if key == VK_DELETE.0 {
-            delete_forward(&mut n);
-            changed = true;
-        } else if key == VK_LEFT.0 {
-            let prev = n.caret.saturating_sub(1);
-            move_caret(&mut n, prev);
-            changed = true;
-        } else if key == VK_RIGHT.0 {
-            let next = n.caret + 1;
-            move_caret(&mut n, next);
-            changed = true;
-        } else if key == VK_HOME.0 {
-            move_caret(&mut n, 0);
-            changed = true;
-        } else if key == VK_END.0 {
-            move_caret(&mut n, count);
-            changed = true;
-        }
-    }
-    if changed {
-        unsafe {
-            SetTimer(Some(hwnd), CARET_TIMER, 530, None);
-        }
-        redraw_notch(hwnd);
+/// Esc in the bar closes it, and stops a running request.
+fn escape_notch(hwnd: HWND) {
+    let busy = overlay_flags().2;
+    collapse_notch(hwnd);
+    if busy {
+        send(TrayCmd::Stop);
     }
 }
 
-fn on_notch_char(hwnd: HWND, u: u16) {
-    if u < 0x20 {
-        return;
-    }
-    let typed = if let Ok(mut n) = NOTCH.lock() {
-        if !n.expanded {
-            false
-        } else {
-            push_utf16(&mut n, u);
-            true
+/// After a popup menu (which makes the notch the foreground window): the
+/// bar keeps the keyboard, anything else gives it back.
+fn after_popup(hwnd: HWND) {
+    if notch_expanded() {
+        if let Some(edit) = notch_edit() {
+            unsafe {
+                let _ = SetFocus(Some(edit));
+            }
         }
     } else {
-        false
-    };
-    if typed {
-        unsafe {
-            SetTimer(Some(hwnd), CARET_TIMER, 530, None);
+        give_back_keyboard(hwnd);
+    }
+}
+
+/// The EDIT's procedure: Enter submits, Esc closes, Ctrl+A selects all, and
+/// the hint shows while it is empty (no common-controls v6 cue banner here).
+unsafe extern "system" fn notch_edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let parent = HWND(NOTCH_HWND.load(Ordering::SeqCst) as *mut _);
+    match msg {
+        WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize => {
+            submit_notch(parent);
+            return LRESULT(0);
         }
-        redraw_notch(hwnd);
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
+            escape_notch(parent);
+            return LRESULT(0);
+        }
+        WM_KEYDOWN if wp.0 == 'A' as usize && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+            unsafe {
+                SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            return LRESULT(0);
+        }
+        // The characters Enter, Esc and Ctrl+A would type: no beep.
+        WM_CHAR if matches!(wp.0, 0x01 | 0x0A | 0x0D | 0x1B) => return LRESULT(0),
+        _ => {}
+    }
+    let orig = NOTCH_EDIT_PROC.load(Ordering::SeqCst);
+    if orig == 0 {
+        return unsafe { DefWindowProcW(h, msg, wp, lp) };
+    }
+    // SAFETY: `orig` is the EDIT class procedure GWLP_WNDPROC returned.
+    let orig: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(orig) };
+    let r = unsafe { CallWindowProcW(orig, h, msg, wp, lp) };
+    if msg == WM_PAINT && unsafe { GetWindowTextLengthW(h) } == 0 {
+        draw_edit_hint(h);
+    }
+    r
+}
+
+fn draw_edit_hint(h: HWND) {
+    unsafe {
+        let dc = GetDC(Some(h));
+        if dc.is_invalid() {
+            return;
+        }
+        let font = HGDIOBJ(SendMessageW(h, WM_GETFONT, None, None).0 as *mut _);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(h, &mut rc);
+        let hid = HideCaret(Some(h)).is_ok();
+        {
+            let _s = (!font.is_invalid()).then(|| paint::select(dc, font));
+            paint::text(dc, rc, NOTCH_HINT, theme::NOTCH_PLACEHOLDER, ONE_LINE);
+        }
+        if hid {
+            let _ = ShowCaret(Some(h));
+        }
+        ReleaseDC(Some(h), dc);
     }
 }
 
@@ -1298,6 +1384,32 @@ fn lp_xy(lp: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Only a left click that opens or uses the command bar activates the notch;
+/// the listening pill, the talk bars and a right click leave the keyboard
+/// where it is.
+fn notch_mouse_activate(hwnd: HWND, lp: LPARAM) -> bool {
+    remember_foreground(hwnd);
+    let button = ((lp.0 as usize >> 16) & 0xFFFF) as u32;
+    if button != WM_LBUTTONDOWN {
+        return false;
+    }
+    let g = geom(hwnd);
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+        let _ = ScreenToClient(hwnd, &mut p);
+    }
+    let opens = match g.mode {
+        NotchMode::Rest | NotchMode::Work => true,
+        NotchMode::Bar => !pt_in(g.wave, p.x, p.y),
+        NotchMode::Listen => false,
+    };
+    if opens {
+        NOTCH_SELF_ACTIVATE.store(true, Ordering::SeqCst);
+    }
+    opens
+}
+
 fn on_notch_click(hwnd: HWND, x: i32, y: i32) {
     let g = geom(hwnd);
     match g.mode {
@@ -1308,9 +1420,9 @@ fn on_notch_click(hwnd: HWND, x: i32, y: i32) {
                 send(TrayCmd::ToggleTalk);
             } else if pt_in(g.model, x, y) {
                 show_providers(hwnd, g.model);
-            } else {
+            } else if let Some(edit) = notch_edit() {
                 unsafe {
-                    let _ = SetFocus(Some(hwnd));
+                    let _ = SetFocus(Some(edit));
                 }
             }
         }
@@ -1335,6 +1447,8 @@ fn show_providers(hwnd: HWND, anchor: RECT) {
         }
         let mut wr = RECT::default();
         let _ = GetWindowRect(hwnd, &mut wr);
+        NOTCH_SELF_ACTIVATE.store(true, Ordering::SeqCst);
+        NOTCH_IN_MENU.store(true, Ordering::SeqCst);
         let _ = SetForegroundWindow(hwnd);
         let id = TrackPopupMenu(
             menu,
@@ -1346,13 +1460,14 @@ fn show_providers(hwnd: HWND, anchor: RECT) {
             None,
         )
         .0 as usize;
+        NOTCH_IN_MENU.store(false, Ordering::SeqCst);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         if let Some((_, spec)) = id.checked_sub(ID_PRESET).and_then(|i| PRESETS.get(i)) {
             send(TrayCmd::SetProvider((*spec).to_string()));
         }
-        let _ = SetFocus(Some(hwnd));
     }
+    after_popup(hwnd);
 }
 
 unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1370,69 +1485,100 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             begin_edit(hwnd);
             LRESULT(0)
         }
+        WM_MOUSEACTIVATE => {
+            let ma = if notch_mouse_activate(hwnd, lp) {
+                MA_ACTIVATE
+            } else {
+                MA_NOACTIVATE
+            };
+            LRESULT(ma as isize)
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = lp_xy(lp);
             on_notch_click(hwnd, x, y);
+            NOTCH_SELF_ACTIVATE.store(false, Ordering::SeqCst);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            NOTCH_SELF_ACTIVATE.store(true, Ordering::SeqCst);
+            NOTCH_IN_MENU.store(true, Ordering::SeqCst);
             show_menu(hwnd);
-            if NOTCH.lock().ok().map(|n| n.expanded).unwrap_or(false) {
-                unsafe {
-                    let _ = SetFocus(Some(hwnd));
-                }
+            NOTCH_IN_MENU.store(false, Ordering::SeqCst);
+            NOTCH_SELF_ACTIVATE.store(false, Ordering::SeqCst);
+            after_popup(hwnd);
+            LRESULT(0)
+        }
+        WM_NOTCH_GIVE_BACK => {
+            if !notch_expanded() {
+                // Not the bar's doing, so the remembered window is stale:
+                // the front-most app gets the keyboard.
+                NOTCH_PREV_FG.store(0, Ordering::SeqCst);
+                give_back_keyboard(hwnd);
             }
             LRESULT(0)
         }
         // Right-click already opened the tray menu on WM_RBUTTONUP.
         WM_CONTEXTMENU => LRESULT(0),
         WM_KEYDOWN => {
-            on_notch_key(hwnd, wp.0 as u16);
-            LRESULT(0)
-        }
-        WM_CHAR => {
-            on_notch_char(hwnd, wp.0 as u16);
+            if wp.0 == VK_ESCAPE.0 as usize {
+                escape_notch(hwnd);
+            }
             LRESULT(0)
         }
         WM_SETFOCUS => {
-            if NOTCH.lock().ok().map(|n| n.expanded).unwrap_or(false) {
-                if let Ok(mut n) = NOTCH.lock() {
-                    n.caret_on = true;
-                }
+            if notch_expanded()
+                && let Some(edit) = notch_edit()
+            {
                 unsafe {
-                    SetTimer(Some(hwnd), CARET_TIMER, 530, None);
+                    let _ = SetFocus(Some(edit));
                 }
-                redraw_notch(hwnd);
             }
             LRESULT(0)
         }
-        WM_KILLFOCUS => {
-            if let Ok(mut n) = NOTCH.lock() {
-                n.caret_on = false;
+        WM_ACTIVATE => {
+            if wp.0 & 0xFFFF == 0 {
+                // Clicked away (WA_INACTIVE): close the bar, keeping its
+                // text. Deferred, so it never fights the window being activated.
+                NOTCH_SELF_ACTIVATE.store(false, Ordering::SeqCst);
+                if notch_expanded() {
+                    if let Ok(mut n) = NOTCH.lock() {
+                        n.expanded = false;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_NOTCH, WPARAM(0), LPARAM(0));
+                    }
+                }
+            } else if !NOTCH_SELF_ACTIVATE.swap(false, Ordering::SeqCst) && !notch_expanded() {
+                // Windows picked the notch as the next window (say, after a
+                // confirmation box closed). A run would type into it.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_NOTCH_GIVE_BACK, WPARAM(0), LPARAM(0));
+                }
             }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_COMMAND => {
+            let id = (wp.0 & 0xFFFF) as i32;
+            let code = ((wp.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_NOTCH_EDIT
+                && code == EN_CHANGE
+                && let Some(edit) = notch_edit()
+            {
+                // Repaint all of it, so the hint shows or goes at once.
+                unsafe {
+                    let _ = InvalidateRect(Some(edit), None, true);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wp.0 as *mut _);
             unsafe {
-                let _ = KillTimer(Some(hwnd), CARET_TIMER);
+                SetTextColor(hdc, COLORREF(theme::NOTCH_TEXT.colorref()));
+                SetBkColor(hdc, COLORREF(theme::NOTCH_FILL.colorref()));
             }
-            redraw_notch(hwnd);
-            LRESULT(0)
+            LRESULT(NOTCH_FILL_BRUSH.load(Ordering::SeqCst))
         }
-        WM_TIMER if wp.0 == CARET_TIMER => {
-            let open = if let Ok(mut n) = NOTCH.lock() {
-                n.caret_on = !n.caret_on;
-                n.expanded
-            } else {
-                false
-            };
-            if open && unsafe { GetFocus() } == hwnd {
-                redraw_notch(hwnd);
-            } else {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), CARET_TIMER);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_GETDLGCODE => LRESULT((DLGC_WANTCHARS | DLGC_WANTARROWS | DLGC_WANTALLKEYS) as isize),
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_NOTCH, WPARAM(0), LPARAM(0));
@@ -1451,13 +1597,15 @@ fn create_notch() {
     let class = register("OpenDiveNotch", Some(notch_proc), WNDCLASS_STYLES(0));
     unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();
-        // No WS_EX_TRANSPARENT: the pill must receive clicks.
-        // No WS_EX_NOACTIVATE: the command bar must take keyboard focus.
+        // No WS_EX_TRANSPARENT: the pill must receive clicks (it is turned
+        // on only while a run acts). No WS_EX_NOACTIVATE: the command bar
+        // must take the keyboard; WM_MOUSEACTIVATE keeps every other click
+        // from activating it.
         let Ok(h) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             PCWSTR(class.as_ptr()),
             PCWSTR::null(),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
             10,
@@ -1471,6 +1619,38 @@ fn create_notch() {
         };
         let _ = SetLayeredWindowAttributes(h, COLORREF(COLOR_KEY.colorref()), 255, LWA_COLORKEY);
         let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        let brush = paint::brush(theme::NOTCH_FILL);
+        NOTCH_FILL_BRUSH.store(brush.0.0 as isize, Ordering::SeqCst);
+        std::mem::forget(brush);
+        let edit_class = wide("EDIT");
+        if let Ok(edit) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(edit_class.as_ptr()),
+            PCWSTR::null(),
+            WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            10,
+            10,
+            Some(h),
+            Some(HMENU(ID_NOTCH_EDIT as isize as *mut _)),
+            Some(inst.into()),
+            None,
+        ) {
+            SendMessageW(
+                edit,
+                EM_SETLIMITTEXT,
+                Some(WPARAM(NOTCH_MAX_CHARS)),
+                Some(LPARAM(0)),
+            );
+            let orig = SetWindowLongPtrW(edit, GWLP_WNDPROC, notch_edit_proc as *const () as isize);
+            if orig != 0 {
+                NOTCH_EDIT_PROC.store(orig, Ordering::SeqCst);
+                NOTCH_EDIT.store(edit.0 as isize, Ordering::SeqCst);
+            } else {
+                let _ = DestroyWindow(edit);
+            }
+        }
         NOTCH_HWND.store(h.0 as isize, Ordering::SeqCst);
         place_notch(h, false);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);

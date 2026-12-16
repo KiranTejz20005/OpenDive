@@ -103,34 +103,461 @@ static RISKY: OnceLock<Regex> = OnceLock::new();
 static MILD: OnceLock<Regex> = OnceLock::new();
 static IMPERATIVE: OnceLock<Regex> = OnceLock::new();
 
-/// 0 .. levels-1: irreversible, high-risk words score top.
-pub fn risk_level(text: &str, levels: u32) -> f64 {
-    let top = levels.max(2) - 1;
-    let risky = re(
+/// Irreversible, high-risk words in English: sending (a submit sends what was
+/// typed), deleting, paying, credentials (signing in sends them), leaving a
+/// list or a plan. Each word with its forms (upstream #211): "deleting the
+/// file" asks, "sender", "payload" and "postcard" do not.
+fn risky_english() -> &'static Regex {
+    re(
         &RISKY,
-        // Each word with its forms (upstream #211): "deleting the file" asks,
-        // "sender", "payload" and "postcard" do not.
         concat!(
             r"(?i)\b(",
-            r"(re)?send(s|ing)?|(re)?sent|repl(y|ies|ying|ied)|forward(s|ing|ed)?|",
+            r"(re)?send(s|ing)?|(re)?sent|submit(s|ting|ted)?|submissions?|",
+            r"repl(y|ies|ying|ied)|forward(s|ing|ed)?|",
             r"publish(es|ing|ed)?|post(s|ing|ed)?|tweet(s|ing|ed)?|",
-            r"delet(e|es|ing|ed)|remov(e|es|ing|ed)|eras(e|es|ing|ed)|trash(es|ing|ed)?|",
+            r"delet(e|es|ing|ed|ions?)|remov(e|es|ing|ed|al)|eras(e|es|ing|ed|ure)|trash(es|ing|ed)?|",
             r"empt(y|ies|ying|ied)\s+(the\s+)?(trash|recycle\s+bin)|permanently|uninstall(s|ing|ed)?|format|",
             r"rm\s+-rf|drop\s+table|",
             r"buy(s|ing)?|bought|purchas(e|es|ing|ed)|pa(y|ys|ying|id)|payments?|checkout|",
             r"(place|places|placing|placed)\s+(an?\s+|the\s+|your\s+|my\s+)?orders?|order\s+now|",
-            r"transfer(s|ring|red)?|wire|",
-            r"passwords?|passcodes?|passphrases?|credentials?|(api|secret|private)\s+keys?",
+            r"transfer(s|ring|red)?|wires?|",
+            r"passwords?|passcodes?|passphrases?|credentials?|(api|secret|private)\s+keys?|",
+            r"unsubscrib(e|es|ing|ed)|sign(s|ing|ed)?[\s-]*in|log(s|ging|ged)?[\s-]*in|logins?|",
+            r"cancel(s|ing|ling|ed|led)?\s+(my\s+|the\s+|your\s+)?(subscriptions?|membership|plan|account|order)",
             r")\b"
         ),
-    );
+    )
+}
+
+/// The same words in the languages upstream covers (es, fr, de, pt, ru),
+/// matched as whole words. More risk words only ever ask for more
+/// confirmations.
+const RISKY_WORDS: &[&str] = &[
+    // es
+    "envía",
+    "enviar",
+    "envia",
+    "manda",
+    "mandar",
+    "borra",
+    "borrar",
+    "elimina",
+    "eliminar",
+    "compra",
+    "comprar",
+    "paga",
+    "pagar",
+    "publica",
+    "publicar",
+    "transfiere",
+    "transferir",
+    "suprimir",
+    "pago",
+    "contraseña",
+    "iniciar sesión",
+    "darse de baja",
+    "darme de baja",
+    "cancelar suscripción",
+    "cancelar la suscripción",
+    "realizar pedido",
+    "enviando",
+    "envío",
+    "envíos",
+    "eliminando",
+    "eliminación",
+    "borrando",
+    "pagando",
+    "pagos",
+    "comprando",
+    "contraseñas",
+    "suprime",
+    "suprimiendo",
+    // fr
+    "envoie",
+    "envoyer",
+    "supprime",
+    "supprimer",
+    "efface",
+    "effacer",
+    "achète",
+    "acheter",
+    "paie",
+    "paye",
+    "payer",
+    "publie",
+    "publier",
+    "transfère",
+    "transférer",
+    "virement",
+    "soumettre",
+    "retirer",
+    "paiement",
+    "mot de passe",
+    "se connecter",
+    "connexion",
+    "se désabonner",
+    "désabonner",
+    "se désinscrire",
+    "désinscrire",
+    "commander",
+    "valider la commande",
+    "envoyez",
+    "envoyant",
+    "envoi",
+    "supprimez",
+    "supprimant",
+    "suppression",
+    "payez",
+    "payant",
+    "paiements",
+    "achetez",
+    "achat",
+    "effacez",
+    "publiez",
+    "soumettez",
+    "mots de passe",
+    "connectez-vous",
+    "désabonnez-vous",
+    // de
+    "sende",
+    "senden",
+    "schick",
+    "schicke",
+    "schicken",
+    "lösche",
+    "löschen",
+    "kaufe",
+    "kaufen",
+    "bezahle",
+    "bezahlen",
+    "zahle",
+    "zahlen",
+    "veröffentliche",
+    "veröffentlichen",
+    "überweise",
+    "überweisen",
+    "absenden",
+    "abschicken",
+    "einreichen",
+    "entfernen",
+    "zahlung",
+    "passwort",
+    "kennwort",
+    "anmelden",
+    "einloggen",
+    "abbestellen",
+    "bestellen",
+    "zahlungspflichtig bestellen",
+    "sendet",
+    "versenden",
+    "versende",
+    "verschicken",
+    "löscht",
+    "löschung",
+    "kauft",
+    "kauf",
+    "bezahlung",
+    "zahlungen",
+    "passwörter",
+    "kennwörter",
+    "entferne",
+    "anmeldung",
+    // pt
+    "envie",
+    "apague",
+    "apagar",
+    "exclua",
+    "excluir",
+    "compre",
+    "pague",
+    "publique",
+    "transfira",
+    "senha",
+    "pagamento",
+    "finalizar compra",
+    "cancelar inscrição",
+    "envio",
+    "excluindo",
+    "exclusão",
+    "apagando",
+    "pagamentos",
+    "senhas",
+    "remover",
+    "removendo",
+    // ru
+    "отправь",
+    "отправить",
+    "удали",
+    "удалить",
+    "купи",
+    "купить",
+    "оплати",
+    "оплатить",
+    "опубликуй",
+    "опубликовать",
+    "переведи",
+    "перевести",
+    "отправка",
+    "удаление",
+    "стереть",
+    "оплата",
+    "пароль",
+    "войти",
+    "вход",
+    "отписаться",
+    "заказать",
+    "оформить заказ",
+    "отправки",
+    "отправляю",
+    "отправлять",
+    "отправляет",
+    "отправьте",
+    "удаления",
+    "удаляю",
+    "удалять",
+    "удаляет",
+    "удалите",
+    "оплаты",
+    "оплачиваю",
+    "оплатите",
+    "покупка",
+    "покупки",
+    "купите",
+    "пароли",
+    "пароля",
+    "паролем",
+    "войдите",
+    "отпишитесь",
+    "отписка",
+];
+
+/// Scripts whose words are not split by spaces the same way (ar, hi, zh, ja,
+/// ko): matched anywhere in the text.
+const RISKY_PLAIN: &[&str] = &[
+    // ar
+    "أرسل",
+    "ارسل",
+    "احذف",
+    "امسح",
+    "اشتر",
+    "ادفع",
+    "انشر",
+    "حذف",
+    "إرسال",
+    "ارسال",
+    "دفع",
+    "شراء",
+    "نشر",
+    "إزالة",
+    "ازالة",
+    "حوالة",
+    "تحويل الأموال",
+    "تحويل الاموال",
+    "تحويل المبلغ",
+    "تحويل مالي",
+    "كلمة المرور",
+    "كلمات المرور",
+    "كلمة السر",
+    "تسجيل الدخول",
+    "إلغاء الاشتراك",
+    "الغاء الاشتراك",
+    "يرسل",
+    "ترسل",
+    // hi
+    "भेज",
+    "हटा",
+    "मिटा",
+    "डिलीट",
+    "खरीद",
+    "भुगतान",
+    "सबमिट",
+    "जमा करें",
+    "पासवर्ड",
+    "लॉग इन",
+    "लॉगिन",
+    "साइन इन",
+    "सदस्यता रद्द",
+    "अनसब्सक्राइब",
+    "ऑर्डर करें",
+    // zh
+    "发送",
+    "删除",
+    "购买",
+    "付款",
+    "支付",
+    "发布",
+    "转账",
+    "提交",
+    "登录",
+    "登入",
+    "密码",
+    "退订",
+    "取消订阅",
+    "下单",
+    "移除",
+    "清空回收站",
+    "清空废纸篓",
+    "發送",
+    "刪除",
+    "購買",
+    "轉帳",
+    "密碼",
+    "取消訂閱",
+    // ja
+    "送信",
+    "送って",
+    "削除",
+    "購入",
+    "支払",
+    "投稿",
+    "送金",
+    "提出",
+    "ログイン",
+    "サインイン",
+    "パスワード",
+    "配信停止",
+    "購読解除",
+    "登録解除",
+    "注文する",
+    "注文を確定",
+    "注文確定",
+    "消去",
+    // ko ("암호" is checked apart: "암호화" means encryption)
+    "보내",
+    "전송",
+    "삭제",
+    "구매",
+    "결제",
+    "게시",
+    "송금",
+    "제출",
+    "로그인",
+    "비밀번호",
+    "구독 취소",
+    "구독취소",
+    "수신 거부",
+    "수신거부",
+    "주문하",
+    "주문 확정",
+    "지우기",
+    "제거",
+    "탈퇴",
+    "보냈",
+    "보낼",
+    "삭제하",
+    "구입",
+    "송신",
+];
+
+/// Invisible characters an app or a page can put inside a word: soft hyphen,
+/// zero-width space and joiners, direction marks, word joiner, BOM and the
+/// other format marks.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}')
+}
+
+/// Cyrillic and Greek letters drawn like Latin ones: "Ѕеnd" reads as Send.
+/// Applied to a second copy only, so Russian words still match as Russian.
+fn lookalike(c: char) -> char {
+    match c {
+        'а' | 'α' => 'a',
+        'в' | 'β' => 'b',
+        'е' | 'ё' | 'ε' => 'e',
+        'з' => '3',
+        'і' | 'ї' | 'ι' => 'i',
+        'ј' | 'ϳ' => 'j',
+        'к' | 'κ' => 'k',
+        'м' => 'm',
+        'н' | 'һ' => 'h',
+        'о' | 'ο' => 'o',
+        'р' | 'ρ' => 'p',
+        'с' | 'ϲ' => 'c',
+        'т' | 'τ' => 't',
+        'у' => 'y',
+        'х' | 'χ' => 'x',
+        'ѕ' => 's',
+        'ԁ' => 'd',
+        'ԛ' => 'q',
+        'ԝ' => 'w',
+        'ӏ' => 'l',
+        'η' => 'n',
+        'ν' => 'v',
+        'υ' => 'u',
+        other => other,
+    }
+}
+
+/// The text as a reader sees it: fullwidth letters (Ｓｅｎｄ) folded to ASCII,
+/// the long s and the Kelvin sign read as s and k, invisible characters
+/// dropped, lower case, and an underscore read as a space (an unlabelled icon
+/// button's only name may be an id such as `send_button`, and `_` is a word
+/// character, so `\b` never found "send" in it).
+pub fn normalize(text: &str) -> String {
+    text.chars()
+        .filter(|c| !invisible(*c))
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            '\u{17f}' => 's',
+            '\u{212a}' => 'k',
+            '_' => ' ',
+            _ => c,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// `word` in `text` with no letter or digit right before or after it.
+fn whole_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, w)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + w.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+fn risky_reading(t: &str) -> bool {
+    if risky_english().is_match(t) {
+        return true;
+    }
+    let mapped: String = t.chars().map(lookalike).collect();
+    if mapped != t && risky_english().is_match(&mapped) {
+        return true;
+    }
+    RISKY_WORDS.iter().any(|w| whole_word(t, w))
+        || RISKY_PLAIN.iter().any(|w| t.contains(w))
+        || t.match_indices("암호")
+            .any(|(i, w)| !t[i + w.len()..].starts_with('화'))
+}
+
+/// A risk word in `text` after [`normalize`], read as is and without
+/// combining accents (a decomposed "submi̇t" reads as submit; the accented
+/// words in the lists keep their own copy).
+pub fn risky(text: &str) -> bool {
+    let n = normalize(text);
+    if risky_reading(&n) {
+        return true;
+    }
+    let bare: String = n
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .collect();
+    bare != n && risky_reading(&bare)
+}
+
+/// 0 .. levels-1: irreversible, high-risk words score top.
+pub fn risk_level(text: &str, levels: u32) -> f64 {
+    let top = levels.max(2) - 1;
     let mild = re(
         &MILD,
         r"(?i)\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b",
     );
-    if risky.is_match(text) {
+    if risky(text) {
         top as f64
-    } else if mild.is_match(text) {
+    } else if mild.is_match(&normalize(text)) {
         (top / 2).max(1) as f64
     } else {
         0.0
@@ -413,8 +840,10 @@ pub fn parse_systemone(
                     Some("predicate") | None => row.get("probability"),
                     Some(_) => None,
                 };
-                answer.probability =
-                    Some(raw.and_then(|v| json_number(v, 1.0)).ok_or_else(malformed)?);
+                answer.probability = Some(
+                    raw.and_then(|v| json_number(v, 1.0))
+                        .ok_or_else(malformed)?,
+                );
             }
             Kind::Choice => {
                 if kind.is_some() && kind != Some("choice") {
@@ -446,15 +875,15 @@ pub fn parse_systemone(
     Ok(out)
 }
 
-/// `post_json` errors are `HTTP {code}: {body}`, `bad JSON response: ...`,
-/// or `network error: ...`. Only a reply the server actually sent is malformed,
-/// and the message keeps the status code, never the body or the URL.
+/// `post_json` errors are `HTTP {code} from {host}: {body}`, `bad JSON
+/// response: ...`, or `network error: ...`. Only a reply the server actually
+/// sent is malformed, and the message keeps the status code, never the body
+/// or the URL.
 fn nemotron_http_error(err: &str) -> String {
-    if let Some(rest) = err.strip_prefix("HTTP ") {
-        let code = rest.split_once(':').map(|(c, _)| c).unwrap_or(rest).trim();
-        if code.parse::<u16>().is_ok_and(|c| c >= 400) {
-            return format!("malformed: Nemotron server answered HTTP {code}");
-        }
+    if let Some((code, _)) = crate::http::split_status(err)
+        && code >= 400
+    {
+        return format!("malformed: Nemotron server answered HTTP {code}");
     }
     if err.starts_with("bad JSON") {
         return MALFORMED_ANSWERS.to_string();
@@ -479,15 +908,14 @@ impl Decider for NemotronDecider {
             return Ok(vec![]);
         }
         if !images.is_empty() && text.is_empty() {
-            return Err(
-                "Nemotron Decision reads text only and got only a screenshot".into(),
-            );
+            return Err("Nemotron Decision reads text only and got only a screenshot".into());
         }
         let start = Instant::now();
         let body = systemone_body(&self.model, text, questions);
         let url = format!("{}/systemone", self.base_url);
         let headers: &[(&str, String)] = &[];
-        let reply = crate::http::post_json(&url, headers, &body).map_err(|e| nemotron_http_error(&e))?;
+        let reply =
+            crate::http::post_json(&url, headers, &body).map_err(|e| nemotron_http_error(&e))?;
         parse_systemone(
             questions,
             &reply,
@@ -692,5 +1120,64 @@ mod tests {
         assert!(err.contains("text only"), "{err}");
         assert!(!err.starts_with("malformed:"), "{err}");
         assert!(bare.decide(&[], "", &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn joined_and_disguised_risk_words_are_read() {
+        for t in [
+            "send_button",
+            "btn_delete",
+            "Delete_All",
+            "pay_now",
+            "submit_form",
+            "login_form",
+            "sign_in_with_apple",
+            "Sign-in",
+            "Sign-In to continue",
+            "Log-in",
+            "logging-in",
+            "Unsubscribe",
+            "Cancel my subscription",
+            "Ｓｅｎｄ",
+            "Se\u{200b}nd",
+            "\u{405}\u{435}nd", // Cyrillic S and e
+            "Enviar",
+            "Löschen",
+            "Mot de passe",
+            "Удалить",
+            "पासवर्ड",
+            "删除",
+            "암호",
+        ] {
+            assert!(risky(t), "{t:?}");
+            assert_eq!(risk_level(t, 5), 4.0, "{t:?}");
+        }
+        for t in [
+            "payload_size",
+            "sender_name",
+            "postal_code",
+            "search_field",
+            "close_button",
+            "cancel_button",
+            "settings_button",
+            "user_name",
+            "email_address",
+            "order_history",
+            "zoom_in",
+            "sign_up",
+            "log_out",
+            "Design-in",
+            "Plug-in",
+            "check-in",
+            "built-in",
+            "Sign-out",
+            "blog-index",
+            "e-mail",
+            "암호화",
+            "Cancel",
+        ] {
+            assert!(!risky(t), "{t:?}");
+            assert!(risk_level(t, 5) < 4.0, "{t:?}");
+        }
     }
 }

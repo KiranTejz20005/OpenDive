@@ -65,6 +65,9 @@ pub enum VadEvent {
 /// stays at least `noise_escape_db` under the loudest chunk of this utterance
 /// and within `noise_steady_db` of one level for `noise_escape_ms`. Speech
 /// rises and falls by more than that, so it is not taken for that noise.
+/// Dips between quiet syllables can fall below the speech gate: a dip more
+/// than `noise_steady_db` under the run's level for 40 ms or more breaks the
+/// run, while a shorter or shallower one neither counts nor erases it.
 /// `noise_escape_ms` of 0 turns the escape off.
 pub struct EnergyVad {
     pub rate: u32,
@@ -82,6 +85,8 @@ pub struct EnergyVad {
     steady_samples: u64,
     steady_lo: f64,
     steady_hi: f64,
+    /// Samples of the current deep dip under the steady run's level.
+    dip_samples: u64,
     peak_db: f64,
     active: bool,
     buf: Vec<i16>,
@@ -106,6 +111,7 @@ impl EnergyVad {
             steady_samples: 0,
             steady_lo: 0.0,
             steady_hi: 0.0,
+            dip_samples: 0,
             peak_db: -120.0,
             active: false,
             buf: Vec::new(),
@@ -136,6 +142,7 @@ impl EnergyVad {
                 self.active = true;
                 self.silent = 0;
                 self.steady_samples = 0;
+                self.dip_samples = 0;
                 self.buf = self.pre.concat();
                 out.push(VadEvent::Start);
             }
@@ -167,9 +174,22 @@ impl EnergyVad {
         out
     }
 
-    /// Track a run of quiet, steady sound. Silence neither extends nor breaks
-    /// it: the hangover handles silence. Counts samples, like the rest of `feed`.
+    /// Track a run of quiet, steady sound. Silence does not extend it: the
+    /// hangover handles silence. Counts samples, like the rest of `feed`.
     fn steady(&mut self, db: f64, voiced: bool, samples: u64) {
+        if !voiced && self.steady_samples > 0 {
+            // A hum can drift across the gate. Only a sustained dip well below
+            // its level separates the similar peaks of quiet syllables.
+            let level = (self.steady_lo + self.steady_hi) / 2.0;
+            if level - db > self.noise_steady_db {
+                self.dip_samples += samples;
+                if self.dip_samples * 1000 >= 40 * self.rate as u64 {
+                    self.steady_samples = 0;
+                }
+                return;
+            }
+        }
+        self.dip_samples = 0;
         if !voiced {
             return;
         }
@@ -358,16 +378,13 @@ pub fn describe_http_error(
     }
 }
 
-/// Split an error from [`crate::http`] ("HTTP 404: body" or "network error: ...")
-/// into a status and the rest.
+/// Split an error from [`crate::http`] ("HTTP 404 from host: body" or
+/// "network error: ...") into a status and the rest.
 pub fn split_http_error(e: &str) -> (Option<u16>, &str) {
-    if let Some(rest) = e.strip_prefix("HTTP ") {
-        let (code, body) = rest.split_once(':').unwrap_or((rest, ""));
-        if let Ok(c) = code.trim().parse::<u16>() {
-            return (Some(c), body.trim());
-        }
+    match crate::http::split_status(e) {
+        Some((code, body)) => (Some(code), body),
+        None => (None, e),
     }
-    (None, e)
 }
 
 /// One built speech-to-text request: what [`send`] posts.
@@ -980,6 +997,66 @@ mod tests {
         assert!(!v.active());
     }
 
+    /// Feed `pcm` in `chunk`-sample pieces; the sample index of each event.
+    fn boundaries(v: &mut EnergyVad, pcm: &[i16], chunk: usize) -> Vec<(&'static str, usize)> {
+        let mut out = Vec::new();
+        for (i, c) in pcm.chunks(chunk).enumerate() {
+            for e in v.feed(c) {
+                let kind = match e {
+                    VadEvent::Start => "start",
+                    VadEvent::End(_) => "end",
+                };
+                out.push((kind, (i + 1) * chunk));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn quiet_syllables_dipping_below_the_gate_stay_in_one_request() {
+        // Only the tops of these syllables clear the gate. Counting just those
+        // peaks as a steady sound used to end the request halfway through
+        // (upstream PR 773). 160 samples = 10 ms.
+        let mut pcm = pcm16(8_000, 160 * 50); // a word, 500 ms
+        for _ in 0..30 {
+            pcm.extend(pcm16(1_000, 160 * 4)); // a quiet syllable's top, 40 ms
+            pcm.extend(pcm16(60, 160 * 6)); // the dip between syllables, 60 ms
+        }
+        pcm.extend(pcm16(10, 160 * 150));
+        let mut v = EnergyVad::new(1_000);
+        v.noise_db = -70.0;
+        let events = boundaries(&mut v, &pcm, 160);
+        let kinds: Vec<&str> = events.iter().map(|e| e.0).collect();
+        assert_eq!(kinds, ["start", "end"], "{events:?}");
+        // The 1 s hangover after the last syllable's top ends it, not the
+        // noise escape (which would have closed it after 19 syllables).
+        assert_eq!(events[1].1, 160 * (50 + 29 * 10 + 4 + 100), "{events:?}");
+    }
+
+    #[test]
+    fn a_short_dip_under_the_gate_keeps_the_noise_timer() {
+        // A hum that dips just under the gate for 20 ms: the dip neither
+        // counts toward the 750 ms of noise nor restarts it.
+        let mut pcm = pcm16(8_000, 160 * 30);
+        pcm.extend(pcm16(1_600, 160 * 30));
+        pcm.extend(pcm16(60, 160 * 2));
+        pcm.extend(pcm16(1_600, 160 * 60));
+        let mut v = EnergyVad::new(2_000);
+        v.noise_db = -70.0;
+        let events = boundaries(&mut v, &pcm, 160);
+        // 300 ms + 450 ms of hum = 750 ms, the 20 ms dip not counted.
+        assert_eq!(events.last(), Some(&("end", 160 * (30 + 30 + 2 + 45))));
+        // A 40 ms dip restarts the count: 750 ms of hum after it.
+        let mut pcm = pcm16(8_000, 160 * 30);
+        pcm.extend(pcm16(1_600, 160 * 30));
+        pcm.extend(pcm16(60, 160 * 4));
+        pcm.extend(pcm16(1_600, 160 * 80));
+        let mut v = EnergyVad::new(2_000);
+        v.noise_db = -70.0;
+        let events = boundaries(&mut v, &pcm, 160);
+        assert_eq!(events.last(), Some(&("end", 160 * (30 + 30 + 4 + 75))));
+    }
+
     #[test]
     fn noise_escape_off_holds_the_hum() {
         let mut v = EnergyVad::new(2_000);
@@ -1209,6 +1286,10 @@ mod vendor_tests {
     #[test]
     fn splits_http_errors() {
         assert_eq!(split_http_error("HTTP 404: nope"), (Some(404), "nope"));
+        assert_eq!(
+            split_http_error("HTTP 401 from api.groq.com: {\"error\":{}}"),
+            (Some(401), "{\"error\":{}}")
+        );
         assert_eq!(split_http_error("HTTP 500:"), (Some(500), ""));
         assert_eq!(
             split_http_error("network error: timed out"),

@@ -92,6 +92,8 @@ pub const NOTCH_REST_W: i32 = 44;
 pub const NOTCH_REST_H: i32 = 28;
 pub const NOTCH_WORK_H: i32 = 32;
 pub const NOTCH_WORK_MAX_W: i32 = 280;
+// The working pill never outgrows the command bar.
+const _: () = assert!(NOTCH_WORK_MAX_W < NOTCH_BAR_W);
 
 /// `v` device-independent pixels at `dpi` (96 = 100%), rounded.
 pub fn scale(v: i32, dpi: u32) -> i32 {
@@ -359,7 +361,6 @@ mod tests {
         assert_eq!((NOTCH_LISTEN_W, NOTCH_LISTEN_H), (132, 32));
         assert_eq!((NOTCH_REST_W, NOTCH_REST_H), (44, 28));
         assert_eq!(NOTCH_WORK_H, 32);
-        assert!(NOTCH_WORK_MAX_W < NOTCH_BAR_W);
     }
 
     #[test]

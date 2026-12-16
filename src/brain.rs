@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::commands::{
-    Command, HoldKey, LineParser, Parsed, Space, TaskOp, Verb, describe, holds_modifier,
+    Command, HoldKey, LineParser, MAX_STROKE_POINTS, MAX_STROKES_PER_TURN, Parsed, Space, TaskOp,
+    Verb, describe, holds_modifier,
 };
 use crate::computer::Computer;
 use crate::config::{Config, Mode, redact};
@@ -70,9 +71,30 @@ pub struct Signals {
     pub interrupted: Arc<AtomicBool>,
 }
 
+/// After a confirmation closes, input this soon after is still the answer
+/// (the Return or click that closed it), not a takeover.
+pub const ANSWER_GRACE: Duration = Duration::from_millis(100);
+
 impl Signals {
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+    /// The person pressed a key or clicked while the task ran: they took over.
+    pub fn taken_over(&self) -> bool {
+        self.interrupted.load(Ordering::SeqCst)
+    }
+    /// Ask the person something without their answer reading as a takeover.
+    /// Keys and clicks while the question is open, and up to [`ANSWER_GRACE`]
+    /// after it closes, are the answer. A takeover from before the question
+    /// still counts, and Esc twice (the stop flag) always does.
+    pub fn answering<T>(&self, ask: impl FnOnce() -> T) -> T {
+        let before = self.taken_over();
+        let answer = ask();
+        if !before {
+            std::thread::sleep(ANSWER_GRACE);
+            self.interrupted.store(false, Ordering::SeqCst);
+        }
+        answer
     }
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -201,6 +223,11 @@ struct Turn {
     showed: bool,
     refused: bool,
     stop_stream: bool,
+    /// Mouse drawing: strokes started (`drag`, `hold mouse`), move points in
+    /// the stroke held now, and whether a line went past a limit.
+    strokes: u32,
+    stroke_points: u32,
+    stroke_capped: bool,
 }
 
 const MAX_LINES_PER_TURN: u32 = 12;
@@ -228,6 +255,44 @@ fn note_action(p: &Parsed, actions: &mut Vec<(&'static str, String)>) {
             actions.push((v, c.raw.clone()));
         }
     }
+}
+
+/// Why a line may not run under this turn's drawing limits, or None. Counts
+/// strokes (`drag`, `hold mouse`) and moves while a button is held, in
+/// command order. Once a line went past, every later line of the turn is
+/// skipped except a release: letting go of what is held always runs. A
+/// drawing is otherwise bounded only by the reply; the prompt's limit is text.
+fn stroke_limit(cmd: &Command, turn: &mut Turn, gate: &SafetyGate) -> Option<String> {
+    if turn.stroke_capped {
+        return match cmd.verb {
+            Verb::Release(_) => None,
+            _ => Some("an earlier line went past the drawing limit".into()),
+        };
+    }
+    let held = gate.held.iter().any(|k| k.starts_with("mouse"));
+    match cmd.verb {
+        Verb::Drag { .. } | Verb::Hold(HoldKey::Mouse(_)) => {
+            if turn.strokes >= MAX_STROKES_PER_TURN {
+                return Some(format!(
+                    "more than {MAX_STROKES_PER_TURN} strokes in one turn"
+                ));
+            }
+            turn.strokes += 1;
+            if matches!(cmd.verb, Verb::Hold(_)) {
+                turn.stroke_points = 0;
+            }
+        }
+        Verb::Move { .. } if held => {
+            if turn.stroke_points >= MAX_STROKE_POINTS {
+                return Some(format!(
+                    "more than {MAX_STROKE_POINTS} move points in one stroke"
+                ));
+            }
+            turn.stroke_points += 1;
+        }
+        _ => {}
+    }
+    None
 }
 
 impl<'a> Agent<'a> {
@@ -275,8 +340,11 @@ impl<'a> Agent<'a> {
             self.cfg.confirmations,
         );
         let ui = self.ui.clone();
+        let signals = self.signals.clone();
         g.confirm = Some(Box::new(move |cmd: &Command, v| {
-            ui.confirm(&describe(cmd), &v.reason)
+            // The y and Return typed at the terminal, or the click on the
+            // dialog, are the answer: they must not cut the approved line.
+            signals.answering(|| ui.confirm(&describe(cmd), &v.reason))
         }));
         g
     }
@@ -312,7 +380,10 @@ impl<'a> Agent<'a> {
             return None;
         }
         let now = self.born.elapsed().as_secs_f64();
-        let intent = instant::matches(text, self.last_scroll, now)?;
+        // Browser shortcuts (back, reload, new tab ...) run here only in a
+        // known browser: the app input goes to decides.
+        let app = self.computer.front_app();
+        let intent = instant::matches(text, self.last_scroll, now, app.as_deref())?;
         let frame = self
             .computer
             .frame(self.cfg.max_edge, self.cfg.jpeg_quality)
@@ -360,7 +431,14 @@ impl<'a> Agent<'a> {
                 );
             }
         }
-        let mut r = RunResult::new(if feedback.is_empty() { "done" } else { "error" });
+        let status = if self.signals.stopped() {
+            "stopped"
+        } else if feedback.is_empty() {
+            "done"
+        } else {
+            "error"
+        };
+        let mut r = RunResult::new(status);
         r.commands = turn.commands;
         r.summary = confirmed.join("; ");
         r.error = feedback.first().cloned();
@@ -563,7 +641,7 @@ impl<'a> Agent<'a> {
                         );
                     }
                 }
-                !(turn.stop_stream || self.signals.stopped())
+                !(turn.stop_stream || self.signals.stopped() || self.signals.taken_over())
             });
             if stream.is_ok() && !turn.stop_stream {
                 for p in parser.flush() {
@@ -622,15 +700,20 @@ impl<'a> Agent<'a> {
             }
             result.commands += turn.commands;
             if let Err(e) = stream {
+                // Name the model: "model openai:gpt-x failed: HTTP 401 from
+                // api.openai.com: ...", not a bare status line.
                 result.status = "error".into();
-                result.error = Some(e);
+                result.error = Some(redact(&format!(
+                    "model {} failed: {e}",
+                    self.provider.name()
+                )));
                 break;
             }
             if self.signals.stopped() {
                 result.status = "stopped".into();
                 break;
             }
-            if turn.commands == 0 {
+            if turn.commands == 0 && !self.signals.taken_over() {
                 feedback.push(
                     "Your last reply had no valid command lines. Reply with commands only.".into(),
                 );
@@ -817,6 +900,29 @@ impl<'a> Agent<'a> {
         rec.acknowledge(verb, role.as_deref(), label.as_deref(), typed.as_deref());
     }
 
+    /// A line not sent because the person took over (their own key or click).
+    fn skip_taken_over(
+        &mut self,
+        cmd: &Command,
+        turn: &mut Turn,
+        feedback: &mut Vec<String>,
+        confirmed: &mut Vec<String>,
+    ) {
+        let written = cmd.as_written();
+        if !turn.stop_stream {
+            feedback.push(format!(
+                "{written} and the rest of that turn were not sent: the user took over the keyboard or mouse."
+            ));
+        }
+        turn.stop_stream = true;
+        confirmed.push(format!("{written} (skipped: interrupted)"));
+        self.ui.print(&format!(
+            "  SKIPPED {}: you took over before it was sent",
+            cmd.raw
+        ));
+        self.log.log("interrupt_skipped", json!({"line": cmd.raw}));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle(
         &mut self,
@@ -865,6 +971,12 @@ impl<'a> Agent<'a> {
     ) {
         if self.signals.stopped() {
             turn.stop_stream = true;
+            return;
+        }
+        if self.signals.taken_over() {
+            // The person is using the keyboard or mouse: send nothing more
+            // this turn. The next turn re-checks the screen.
+            self.skip_taken_over(&cmd, turn, feedback, confirmed);
             return;
         }
         turn.commands += 1;
@@ -977,7 +1089,24 @@ impl<'a> Agent<'a> {
             return;
         }
 
+        if let Some(why) = stroke_limit(&cmd, turn, gate) {
+            // Not a denial: the model finishes the drawing next turn.
+            if !turn.stroke_capped {
+                feedback.push(format!(
+                    "{written} and the rest of that turn were skipped: {why}. One turn draws at most {MAX_STROKES_PER_TURN} strokes and {MAX_STROKE_POINTS} move points in one stroke; look at the new screenshot and draw the rest now."
+                ));
+                self.ui.print(&format!("  SKIPPED {}: {why}", cmd.raw));
+            }
+            turn.stroke_capped = true;
+            confirmed.push(format!("{written} (skipped: {why})"));
+            return;
+        }
+
         let context = format!("Task: {task}");
+        // Restored when a stop or a takeover skips the line after the gate:
+        // the gate counted a hold or typed text that never reached the app.
+        let held_before = gate.held.clone();
+        let text_before = gate.pending_text.clone();
         let verdict = gate.check(&cmd, Some(frame), &context);
         self.log.log("command", json!({"line": cmd.raw, "verdict": format!("{:?}", verdict.action), "reason": verdict.reason, "risk": verdict.risk, "backend": verdict.backend}));
         match verdict.action {
@@ -1007,6 +1136,24 @@ impl<'a> Agent<'a> {
             }
             confirmed.push(written);
             self.note_routine(&cmd);
+            return;
+        }
+        if self.signals.stopped() || self.signals.taken_over() {
+            // Stopped or taken over while the gate ran (a decider call, a
+            // confirmation): a stopped run sends nothing more.
+            gate.held = held_before;
+            gate.pending_text = text_before;
+            if self.signals.stopped() {
+                confirmed.push(format!("{written} (skipped: stopped)"));
+                self.ui.print(&format!(
+                    "  SKIPPED {}: stopped before it was sent",
+                    cmd.raw
+                ));
+                self.log.log("stop_skipped", json!({"line": cmd.raw}));
+                turn.stop_stream = true;
+            } else {
+                self.skip_taken_over(&cmd, turn, feedback, confirmed);
+            }
             return;
         }
         if let Verb::Wait { ms } = cmd.verb {
@@ -1135,7 +1282,7 @@ mod tests {
             &[same, same, same, "done \"x\"\n"],
             false,
         );
-        let r = a.run("log in");
+        let r = a.run("fill in the name field");
         assert_eq!(r.status, "stuck");
         let e = r.error.unwrap();
         assert!(
@@ -1168,7 +1315,7 @@ mod tests {
             &[same, same, "click 100 100\npress enter\n", "done \"ok\"\n"],
             false,
         );
-        let r = a.run("submit");
+        let r = a.run("search for it");
         assert_eq!(r.status, "done");
         drop(a);
         assert_eq!(
@@ -1279,5 +1426,182 @@ mod tests {
         drop(a);
         assert_eq!(c.log.len(), 1);
         assert!(c.log[0].starts_with("scroll "));
+    }
+
+    /// A printed line and what it does to the signals when it shows.
+    type PrintHook = (&'static str, fn(&Signals));
+
+    /// Answers confirmations with a scripted action on the shared signals.
+    struct Answerer {
+        signals: Signals,
+        on_confirm: fn(&Signals),
+        yes: bool,
+        on_print: Option<PrintHook>,
+    }
+    impl Ui for Answerer {
+        fn print(&self, line: &str) {
+            if let Some((want, act)) = self.on_print
+                && line.trim() == want
+            {
+                act(&self.signals);
+            }
+        }
+        fn confirm(&self, _: &str, _: &str) -> bool {
+            (self.on_confirm)(&self.signals);
+            self.yes
+        }
+    }
+
+    fn answered_agent<'a>(c: &'a mut FakeComputer, script: &[&str], ui: Answerer) -> Agent<'a> {
+        let signals = ui.signals.clone();
+        Agent::new(
+            cfg(Mode::Drive),
+            Arc::new(Fake::scripted(script)),
+            None,
+            c,
+            Arc::new(ui),
+            signals,
+        )
+    }
+
+    #[test]
+    fn a_stop_during_the_confirmation_sends_nothing() {
+        let mut c = FakeComputer::default();
+        let signals = Signals::default();
+        // Ctrl+Enter sends: it asks. Esc twice lands while the question is open.
+        let mut a = answered_agent(
+            &mut c,
+            &["hold shift\npress ctrl+enter\n"],
+            Answerer {
+                signals: signals.clone(),
+                on_confirm: |s| s.request_stop(),
+                yes: true,
+                on_print: None,
+            },
+        );
+        let r = a.run("reply to the thread");
+        assert_eq!(r.status, "stopped");
+        drop(a);
+        assert_eq!(
+            c.log,
+            vec!["hold shift"],
+            "the approved line was never sent"
+        );
+    }
+
+    #[test]
+    fn the_answer_to_a_confirmation_is_not_a_takeover() {
+        let mut c = FakeComputer::default();
+        let signals = Signals::default();
+        // The y and Return typed at the terminal reach the keyboard hook.
+        let mut a = answered_agent(
+            &mut c,
+            &["press ctrl+enter\nclick 10 10\n", "done \"sent\"\n"],
+            Answerer {
+                signals: signals.clone(),
+                on_confirm: |s| s.interrupted.store(true, Ordering::SeqCst),
+                yes: true,
+                on_print: None,
+            },
+        );
+        let r = a.run("reply to the thread");
+        assert_eq!(r.status, "done");
+        assert!(!signals.taken_over());
+        drop(a);
+        assert_eq!(c.log, vec!["press ctrl+enter", "click 10 10"]);
+    }
+
+    #[test]
+    fn a_takeover_skips_the_rest_of_the_turn() {
+        let mut c = FakeComputer::default();
+        let signals = Signals::default();
+        // The person clicks while the first line goes out.
+        let mut a = answered_agent(
+            &mut c,
+            &["click 10 10\nclick 20 20\nclick 30 30\n", "done \"ok\"\n"],
+            Answerer {
+                signals: signals.clone(),
+                on_confirm: |_| {},
+                yes: false,
+                on_print: Some(("click 10 10", |s| {
+                    s.interrupted.store(true, Ordering::SeqCst)
+                })),
+            },
+        );
+        let r = a.run("tidy up the desktop icons");
+        assert_eq!(r.status, "done");
+        drop(a);
+        assert_eq!(c.log, vec!["click 10 10"], "nothing after the takeover");
+    }
+
+    #[test]
+    fn a_takeover_before_an_mcp_line_skips_it() {
+        let mut c = FakeComputer::default();
+        let (mut a, _, _) = agent(&mut c, Mode::Drive, &[], true);
+        a.signals.interrupted.store(true, Ordering::SeqCst);
+        let out = a.act(&["click 10 10".into()]);
+        assert!(out[0].contains("skipped: interrupted"), "{out:?}");
+        drop(a);
+        assert!(c.log.is_empty());
+    }
+
+    #[test]
+    fn the_stroke_limit_holds_in_code() {
+        let mut c = FakeComputer::default();
+        let drags: String = (0..8).map(|i| format!("drag 10 {i}0 50 {i}0\n")).collect();
+        let script = format!("{drags}release mouse\n");
+        let (mut a, fake, _) = agent(&mut c, Mode::Drive, &[&script, "done \"drawn\"\n"], true);
+        let r = a.run("draw lines in paint");
+        assert_eq!(r.status, "done");
+        assert!(
+            fake.calls()[1][1]
+                .content
+                .contains("at most 6 strokes and 40 move points")
+        );
+        drop(a);
+        let ran: Vec<&String> = c.log.iter().filter(|l| l.starts_with("drag")).collect();
+        assert_eq!(ran.len(), MAX_STROKES_PER_TURN as usize);
+        assert_eq!(
+            c.log.last().unwrap(),
+            "release mouse",
+            "a release always runs"
+        );
+    }
+
+    struct Broken;
+    impl Provider for Broken {
+        fn name(&self) -> String {
+            "openai:gpt-test".into()
+        }
+        fn stream(
+            &self,
+            _: &[Message],
+            _: &[Frame],
+            _: u32,
+            _: &mut crate::providers::OnText,
+        ) -> Result<crate::providers::Timing, String> {
+            Err("HTTP 401 from api.openai.com: invalid key sk-abcdefghijklmnopqrstu".into())
+        }
+    }
+
+    #[test]
+    fn a_failed_model_call_names_the_model_and_host() {
+        let mut c = FakeComputer::default();
+        let mut a = Agent::new(
+            cfg(Mode::Drive),
+            Arc::new(Broken),
+            None,
+            &mut c,
+            Arc::new(Recorder::default()),
+            Signals::default(),
+        );
+        let r = a.run("make a note");
+        assert_eq!(r.status, "error");
+        let e = r.error.unwrap();
+        assert!(
+            e.starts_with("model openai:gpt-test failed: HTTP 401 from api.openai.com"),
+            "{e}"
+        );
+        assert!(!e.contains("sk-abc"), "{e}");
     }
 }

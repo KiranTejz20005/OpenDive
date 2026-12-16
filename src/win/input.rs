@@ -192,7 +192,10 @@ impl Input {
 
     pub fn type_text(&self, text: &str) -> Result<(), String> {
         self.guard()?;
-        for ch in text.chars() {
+        for (i, ch) in text.chars().enumerate() {
+            if i % 8 == 0 && super::hook::should_halt() {
+                return Err("stopped while typing".into());
+            }
             match ch {
                 '\n' => send(&[key(0x0D, false, false), key(0x0D, true, false)])?,
                 '\r' => {}

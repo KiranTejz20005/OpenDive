@@ -7,6 +7,7 @@
 //! find | go back | go forward | reload | new tab | undo
 //!   exact English or Spanish phrases -> one chord:
 //!   control+f, alt+left, alt+right, control+r, control+t, control+z
+//!   all but undo only when input goes to a known web browser
 //! scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 120 px, default 3)
 //! next tab | previous tab    -> press control+tab | press control+shift+tab
 //! zoom in | zoom out         -> press control+= | press control+-
@@ -108,7 +109,13 @@ fn has_quote(s: &str) -> bool {
     s.chars().any(|c| {
         matches!(
             c,
-            '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}' | '\u{00ab}' | '\u{00bb}'
+            '"' | '\''
+                | '\u{201c}'
+                | '\u{201d}'
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{00ab}'
+                | '\u{00bb}'
         )
     })
 }
@@ -207,14 +214,71 @@ fn shortcut_regex() -> &'static Regex {
     })
 }
 
+/// Browser process names as Windows reports them (lowercase, no `.exe`).
+const BROWSER_NAMES: &[&str] = &[
+    "chrome",
+    "msedge",
+    "edge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "arc",
+    "zen",
+    "librewolf",
+    "waterfox",
+    "floorp",
+    "thorium",
+    "whale",
+    "duckduckgo",
+    "chromium",
+    "iexplore",
+    "orion",
+    "comet",
+    "dia",
+    "sigmaos",
+];
+
+/// True when `app` (the front app as the computer reports it, such as
+/// `chrome.exe (Inbox - Google Chrome)`) is a known web browser.
+pub fn is_browser(app: Option<&str>) -> bool {
+    let Some(app) = app else {
+        return false;
+    };
+    let name = app.trim();
+    // "process (window title)": the process decides, not the title.
+    let name = name.split_once(" (").map(|(p, _)| p).unwrap_or(name);
+    let name = name.trim().to_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name).trim();
+    static FAMILY: OnceLock<Regex> = OnceLock::new();
+    BROWSER_NAMES.contains(&name)
+        || re(
+            &FAMILY,
+            r"^(?:google\s+chrome|chromium|microsoft\s+edge|mozilla\s+firefox|firefox|brave(?:\s+browser)?|opera)(?:\s.*)?$",
+        )
+        .is_match(name)
+}
+
 /// Exact local shortcuts, before any other intent. None when the phrase is
-/// longer, quoted, or not one of these chords.
-fn shortcut(low: &str) -> Option<Intent> {
+/// longer, quoted, or not one of these chords. Find, back, forward, reload
+/// and new tab mean something else outside a browser (Ctrl+R replies in
+/// Outlook, Ctrl+F forwards there, Alt+Left moves a word in some editors),
+/// so they run here only when `app` is a known browser; anywhere else the
+/// phrase goes to the model (`Some(None)`). Undo is the same everywhere.
+fn shortcut(low: &str, app: Option<&str>) -> Option<Option<Intent>> {
     if has_quote(low) {
         return None;
     }
     let low = low.trim_start_matches(['¡', '¿']).trim();
     let caps = shortcut_regex().captures(low)?;
+    let browser_only = ["find", "back", "forward", "reload", "newtab"]
+        .iter()
+        .any(|g| caps.name(g).is_some());
+    if browser_only && !is_browser(app) {
+        // Not here, and not as anything else either: "open the find bar"
+        // must not become `open "find bar"`.
+        return Some(None);
+    }
     let keys: &[&str] = if caps.name("find").is_some() {
         &["control", "f"]
     } else if caps.name("back").is_some() {
@@ -230,12 +294,18 @@ fn shortcut(low: &str) -> Option<Intent> {
     } else {
         return None;
     };
-    Some(press(keys))
+    Some(Some(press(keys)))
 }
 
 /// The instant command `text` asks for, or None (send it to the model).
 /// `last_scroll` is (time, dx, dy) of the last scroll in this session.
-pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Option<Intent> {
+/// `app` is the app input goes to (None: unknown).
+pub fn matches(
+    text: &str,
+    last_scroll: Option<(f64, i64, i64)>,
+    now: f64,
+    app: Option<&str>,
+) -> Option<Intent> {
     if text.trim().contains('\n') || text.chars().count() > MAX_TYPE_CHARS + 16 {
         return None;
     }
@@ -249,10 +319,12 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
         return None;
     }
     let low = s.to_lowercase();
-    if let Some(intent) = shortcut(&low) {
-        return Some(intent);
+    if let Some(intent) = shortcut(&low, app) {
+        return intent;
     }
-    let (verb, rest) = s.split_once(' ').unwrap_or((&s, ""));
+    // Split the verb on any whitespace, not only a space: pasted or dictated
+    // text may carry a tab or a no-break space after it ("press\tctrl+t").
+    let (verb, rest) = s.split_once(char::is_whitespace).unwrap_or((&s, ""));
     let verb = verb.to_lowercase();
     let rest = rest.trim();
 
@@ -294,6 +366,11 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
             .trim()
             .to_string();
         let lower = name.to_lowercase();
+        // A named window or tab ("open the report window") is not an app:
+        // the planner finds it.
+        if lower.ends_with(" window") || lower.ends_with(" tab") {
+            return None;
+        }
         if name.is_empty()
             || name.chars().count() > MAX_OPEN_CHARS
             || name.split_whitespace().count() > 4
@@ -381,17 +458,16 @@ pub fn matches(text: &str, last_scroll: Option<(f64, i64, i64)>, now: f64) -> Op
     static CLICK: OnceLock<Regex> = OnceLock::new();
     if let Some(m) = re(
         &CLICK,
-        r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$",
+        r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$",
     )
     .captures(&low)
     {
-        let word: String = m[1].chars().filter(|c| *c != '-' && *c != ' ').collect();
-        return Some(match word.as_str() {
-            "doubleclick" => Intent::Click {
+        return Some(match m.get(1).map(|g| g.as_str()) {
+            Some("double") => Intent::Click {
                 right: false,
                 count: 2,
             },
-            "rightclick" => Intent::Click {
+            Some("right") => Intent::Click {
                 right: true,
                 count: 1,
             },
@@ -469,7 +545,7 @@ mod tests {
     use super::*;
 
     fn m(s: &str) -> Option<Intent> {
-        matches(s, None, 0.0)
+        matches(s, None, 0.0, Some("chrome.exe (New Tab - Google Chrome)"))
     }
 
     #[test]
@@ -611,14 +687,8 @@ mod tests {
         ] {
             assert_eq!(m(phrase), Some(undo.clone()), "{phrase}");
         }
-        assert_eq!(
-            plan(&find, 20, 10, None).unwrap(),
-            vec!["press control+f"]
-        );
-        assert_eq!(
-            plan(&back, 20, 10, None).unwrap(),
-            vec!["press alt+left"]
-        );
+        assert_eq!(plan(&find, 20, 10, None).unwrap(), vec!["press control+f"]);
+        assert_eq!(plan(&back, 20, 10, None).unwrap(), vec!["press alt+left"]);
         assert_eq!(
             plan(&forward, 20, 10, None).unwrap(),
             vec!["press alt+right"]
@@ -684,9 +754,7 @@ mod tests {
         );
         assert_eq!(
             m("open mailto:me@example.org?subject=Hi"),
-            Some(Intent::Open(
-                "mailto:me@example.org?subject=Hi".into()
-            ))
+            Some(Intent::Open("mailto:me@example.org?subject=Hi".into()))
         );
         assert_eq!(m("open Notes.exe"), Some(Intent::Open("Notes.exe".into())));
         assert_eq!(
@@ -694,7 +762,10 @@ mod tests {
             Some(Intent::Open("com.apple.Notes".into()))
         );
         assert_eq!(m("open notes.pdf"), Some(Intent::Open("notes.pdf".into())));
-        assert_eq!(m("open readme.txt"), Some(Intent::Open("readme.txt".into())));
+        assert_eq!(
+            m("open readme.txt"),
+            Some(Intent::Open("readme.txt".into()))
+        );
         assert_eq!(m("open example.com and find the docs"), None);
         // Other schemes are not an instant open; the parser rejects those lines.
         assert_eq!(m("open file:///tmp/secret"), None);
@@ -713,7 +784,7 @@ mod tests {
 
     #[test]
     fn repeat_and_plans() {
-        let r = matches("a little more", Some((10.0, 0, 360)), 12.0).unwrap();
+        let r = matches("a little more", Some((10.0, 0, 360)), 12.0, None).unwrap();
         assert_eq!(
             r,
             Intent::Repeat {
@@ -727,7 +798,7 @@ mod tests {
             vec!["scroll 50 50 0 180"]
         );
         assert_eq!(
-            matches("again", Some((10.0, 0, 360)), 30.0),
+            matches("again", Some((10.0, 0, 360)), 30.0, None),
             None,
             "too late"
         );
@@ -759,6 +830,71 @@ mod tests {
         assert_eq!(
             plan(&Intent::Type("x\"y".into()), 10, 10, None).unwrap(),
             vec!["type \"x\\\"y\""]
+        );
+    }
+
+    #[test]
+    fn browser_shortcuts_run_only_in_a_browser() {
+        for app in [
+            Some("chrome.exe (Inbox - Google Chrome)"),
+            Some("msedge.exe"),
+            Some("firefox"),
+            Some("Brave Browser"),
+            Some("Google Chrome Canary"),
+        ] {
+            assert!(is_browser(app), "{app:?}");
+            assert!(matches("go back", None, 0.0, app).is_some(), "{app:?}");
+        }
+        for app in [
+            None,
+            Some("OUTLOOK.EXE (Inbox - Outlook)"),
+            Some("notepad.exe (chrome notes.txt - Notepad)"),
+            Some("Code.exe (main.rs)"),
+        ] {
+            assert!(!is_browser(app), "{app:?}");
+            for phrase in [
+                "go back",
+                "reload",
+                "find",
+                "new tab",
+                "go forward",
+                "open the find bar",
+            ] {
+                assert_eq!(matches(phrase, None, 0.0, app), None, "{phrase} in {app:?}");
+            }
+            // Undo is the same everywhere.
+            assert_eq!(
+                matches("undo", None, 0.0, app),
+                Some(Intent::Press(vec!["control".into(), "z".into()]))
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_window_or_tab_goes_to_the_model() {
+        assert_eq!(m("open the budget window"), None);
+        assert_eq!(m("open my email tab"), None);
+        assert_eq!(m("open notepad"), Some(Intent::Open("notepad".into())));
+    }
+
+    #[test]
+    fn the_verb_splits_on_any_whitespace() {
+        let t = Some(Intent::Press(vec!["control".into(), "t".into()]));
+        assert_eq!(m("press\tctrl+t"), t);
+        assert_eq!(m("press\u{a0}ctrl+t"), t);
+        assert_eq!(m("type\u{a0}hello"), Some(Intent::Type("hello".into())));
+        let double = Some(Intent::Click {
+            right: false,
+            count: 2,
+        });
+        assert_eq!(m("double  click"), double);
+        assert_eq!(m("double-click here"), double);
+        assert_eq!(
+            m("right\tclick"),
+            Some(Intent::Click {
+                right: true,
+                count: 1
+            })
         );
     }
 }

@@ -124,7 +124,10 @@ impl Recording {
     }
 
     pub fn candidate(&self, status: &str) -> Option<Routine> {
-        if status != "done" || !self.eligible || self.steps.is_empty() || self.steps.len() > MAX_STEPS
+        if status != "done"
+            || !self.eligible
+            || self.steps.is_empty()
+            || self.steps.len() > MAX_STEPS
         {
             return None;
         }
@@ -168,15 +171,7 @@ impl Recording {
 fn mutating(verb: &str) -> bool {
     matches!(
         verb,
-        "click"
-            | "double"
-            | "drag"
-            | "type"
-            | "press"
-            | "hold"
-            | "scroll"
-            | "open"
-            | "focus"
+        "click" | "double" | "drag" | "type" | "press" | "hold" | "scroll" | "open" | "focus"
     )
 }
 
@@ -310,19 +305,27 @@ mod tests {
     fn candidate_requires_done() {
         let mut rec = Recording::new("save the document", "Notepad");
         rec.acknowledge("press", Some("button"), Some("Save"), None);
-        for status in ["asked", "stopped", "error", "timeout", "unverified", "max_turns"] {
+        for status in [
+            "asked",
+            "stopped",
+            "error",
+            "timeout",
+            "unverified",
+            "max_turns",
+        ] {
             assert!(rec.candidate(status).is_none(), "{status}");
         }
         assert!(rec.candidate("done").is_some());
-        assert!(Recording::new("save the document", "Notepad").candidate("done").is_none());
+        assert!(
+            Recording::new("save the document", "Notepad")
+                .candidate("done")
+                .is_none()
+        );
     }
 
     #[test]
     fn secret_request_is_not_saved() {
-        let mut rec = Recording::new(
-            "paste the key sk-abcdefghijklmnopqrstuvwxyz",
-            "Notepad",
-        );
+        let mut rec = Recording::new("paste the key sk-abcdefghijklmnopqrstuvwxyz", "Notepad");
         rec.acknowledge("press", Some("button"), Some("OK"), None);
         assert!(rec.candidate("done").is_none());
     }
@@ -333,10 +336,7 @@ mod tests {
         rec.acknowledge("click", None, None, None);
         rec.acknowledge("press", None, None, None);
         let v = serde_json::to_value(rec.candidate("done").unwrap()).unwrap();
-        assert_eq!(
-            v["steps"],
-            json!([{"action": "plan"}, {"action": "plan"}])
-        );
+        assert_eq!(v["steps"], json!([{"action": "plan"}, {"action": "plan"}]));
         let encoded = v["steps"].to_string();
         assert!(!encoded.contains("100"));
         assert!(!encoded.contains("ctrl"));

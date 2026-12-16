@@ -201,9 +201,41 @@ impl GeneralState {
     }
 }
 
+/// The General values Save compares against: what was loaded, or last saved.
+#[derive(Clone, PartialEq)]
+struct GeneralValues {
+    mode: Mode,
+    provider: String,
+    stt: String,
+    decider: String,
+    speak: bool,
+    confirmations: bool,
+    private_mode: bool,
+    live_wake_word: bool,
+}
+
+impl GeneralState {
+    fn values(&self) -> GeneralValues {
+        GeneralValues {
+            mode: self.mode,
+            provider: self.provider.trim().to_string(),
+            stt: self.stt.trim().to_string(),
+            decider: self.decider.trim().to_string(),
+            speak: self.speak,
+            confirmations: self.confirmations,
+            private_mode: self.private_mode,
+            live_wake_word: self.live_wake_word,
+        }
+    }
+}
+
 struct SettingsState {
     tab: SettingsTab,
     general: GeneralState,
+    /// Save writes only the General fields changed since this, so it never
+    /// undoes a change made elsewhere while the window was open (a mode
+    /// picked in the tray, the planner moved onto a newly saved key).
+    general_base: GeneralValues,
     rows: Vec<ApiRow>,
     auto_checked_once: bool,
 }
@@ -888,15 +920,7 @@ fn create_ui(hwnd: HWND, dpi: u32) -> Ui {
                     (gl.open_cfg_btn, ID_GEN_OPEN_CFG, "Open config.json"),
                     (gl.open_logs_btn, ID_GEN_OPEN_LOGS, "Open run logs"),
                 ] {
-                    children.push(child(
-                        hwnd,
-                        "BUTTON",
-                        lbl,
-                        owner,
-                        r,
-                        id,
-                        button_font.0,
-                    ));
+                    children.push(child(hwnd, "BUTTON", lbl, owner, r, id, button_font.0));
                 }
             }
         }
@@ -1368,7 +1392,13 @@ fn save_row(hwnd: HWND, row: usize) {
                             r.draft.clear();
                         }
                     });
-                    set_row_status(hwnd, row, "Saved", "Saved — click Test to verify", Tone::Good);
+                    set_row_status(
+                        hwnd,
+                        row,
+                        "Saved",
+                        "Saved — click Test to verify",
+                        Tone::Good,
+                    );
                     emit(SettingsEvent::KeySaved(vendor.to_string()));
                 }
                 Err(e) => set_row_status(hwnd, row, "Error", e, Tone::Bad),
@@ -1404,7 +1434,13 @@ fn save_row(hwnd: HWND, row: usize) {
                             r.draft = url.to_string();
                         }
                     });
-                    set_row_status(hwnd, row, "Saved", "URL saved — click Test to verify", Tone::Good);
+                    set_row_status(
+                        hwnd,
+                        row,
+                        "Saved",
+                        "URL saved — click Test to verify",
+                        Tone::Good,
+                    );
                     emit(SettingsEvent::ConfigSaved);
                 }
                 Err(e) => set_row_status(hwnd, row, "Error", e, Tone::Bad),
@@ -1428,7 +1464,13 @@ fn remove_row(hwnd: HWND, row: usize) {
     match kind {
         RowKind::CloudKey => {
             if !saved {
-                set_row_status(hwnd, row, "Not set", "No saved key to remove", Tone::Neutral);
+                set_row_status(
+                    hwnd,
+                    row,
+                    "Not set",
+                    "No saved key to remove",
+                    Tone::Neutral,
+                );
                 return;
             }
             let text = wide(&format!(
@@ -1473,7 +1515,13 @@ fn remove_row(hwnd: HWND, row: usize) {
                     r.draft = default_url.to_string();
                 }
             });
-            set_row_status(hwnd, row, "Not checked", "Reset to default URL", Tone::Neutral);
+            set_row_status(
+                hwnd,
+                row,
+                "Not checked",
+                "Reset to default URL",
+                Tone::Neutral,
+            );
             emit(SettingsEvent::ConfigSaved);
         }
     }
@@ -1641,42 +1689,41 @@ fn test_done(hwnd: HWND, done: TestDone) {
 
 fn save_general(hwnd: HWND) {
     snapshot_edits();
-    let Some((mode, provider, stt, decider, speak, confirmations, private_mode, live_wake_word)) =
-        with_state(|st| {
-            (
-                st.general.mode,
-                st.general.provider.trim().to_string(),
-                st.general.stt.trim().to_string(),
-                st.general.decider.trim().to_string(),
-                st.general.speak,
-                st.general.confirmations,
-                st.general.private_mode,
-                st.general.live_wake_word,
-            )
-        })
-    else {
+    let Some((now, base)) = with_state(|st| (st.general.values(), st.general_base.clone())) else {
         return;
     };
 
+    // Only what changed here: the file may have moved on since it was loaded.
     let (mut cfg, _) = Config::load_checked();
-    cfg.mode = mode;
-    if !provider.is_empty() {
-        cfg.provider = provider;
+    if now.mode != base.mode {
+        cfg.mode = now.mode;
     }
-    if !stt.is_empty() {
-        cfg.stt = stt;
+    if now.provider != base.provider && !now.provider.is_empty() {
+        cfg.provider = now.provider.clone();
     }
-    if !decider.is_empty() {
-        cfg.decider = decider;
+    if now.stt != base.stt && !now.stt.is_empty() {
+        cfg.stt = now.stt.clone();
     }
-    cfg.speak = speak;
-    cfg.confirmations = confirmations;
-    cfg.private_mode = private_mode;
-    cfg.live_wake_word = live_wake_word;
+    if now.decider != base.decider && !now.decider.is_empty() {
+        cfg.decider = now.decider.clone();
+    }
+    if now.speak != base.speak {
+        cfg.speak = now.speak;
+    }
+    if now.confirmations != base.confirmations {
+        cfg.confirmations = now.confirmations;
+    }
+    if now.private_mode != base.private_mode {
+        cfg.private_mode = now.private_mode;
+    }
+    if now.live_wake_word != base.live_wake_word {
+        cfg.live_wake_word = now.live_wake_word;
+    }
 
     match cfg.save() {
         Ok(()) => {
             with_state(|st| {
+                st.general_base = now;
                 st.general.notice = Some(("Settings saved.".into(), Tone::Good));
             });
             emit(SettingsEvent::ConfigSaved);
@@ -1718,7 +1765,13 @@ fn paint_general(hdc: HDC, gl: &GeneralLayout, ui: &Ui, st: &SettingsState, focu
         .unwrap_or("");
     {
         let _f = paint::select(hdc, ui.small_font.0);
-        paint::text(hdc, shift(gl.mode_hint, s), hint, FG_MUTED, ONE_LINE | DT_END_ELLIPSIS);
+        paint::text(
+            hdc,
+            shift(gl.mode_hint, s),
+            hint,
+            FG_MUTED,
+            ONE_LINE | DT_END_ELLIPSIS,
+        );
     }
 
     // 2. Models & Speech card
@@ -2005,6 +2058,9 @@ fn on_paint(hwnd: HWND) -> bool {
         let bmp = Obj(CreateCompatibleBitmap(hdc, w, h).into());
         if mem.is_invalid() || bmp.0.is_invalid() {
             paint_content(hdc, rc, ui, GetFocus());
+            if !mem.is_invalid() {
+                let _ = DeleteDC(mem);
+            }
         } else {
             {
                 let _b = paint::select(mem, bmp.0);
@@ -2459,10 +2515,12 @@ fn run_window(tab: SettingsTab, on_event: OnEvent) {
     ON_EVENT.with(|c| *c.borrow_mut() = Some(on_event));
     let (cfg, _) = Config::load_checked();
     let rows = build_rows(&cfg.base_urls);
+    let general = GeneralState::from_config(&cfg);
     STATE.with(|c| {
         *c.borrow_mut() = Some(SettingsState {
             tab,
-            general: GeneralState::from_config(&cfg),
+            general_base: general.values(),
+            general,
             rows,
             auto_checked_once: false,
         });
@@ -2537,11 +2595,8 @@ fn run_window(tab: SettingsTab, on_event: OnEvent) {
                         save_row(hwnd, row);
                         continue;
                     }
-                    let in_gen = with_ui(|ui| {
-                        ui.gen_edits
-                            .is_some_and(|arr| arr.iter().any(|e| *e == focus))
-                    })
-                    .unwrap_or(false);
+                    let in_gen = with_ui(|ui| ui.gen_edits.is_some_and(|arr| arr.contains(&focus)))
+                        .unwrap_or(false);
                     if in_gen {
                         save_general(hwnd);
                         continue;
@@ -2556,6 +2611,13 @@ fn run_window(tab: SettingsTab, on_event: OnEvent) {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Checks that finished after the window closed: free their results.
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, WM_TEST_DONE, WM_TEST_DONE, PM_REMOVE).as_bool() {
+            if msg.lParam.0 != 0 {
+                drop(Box::from_raw(msg.lParam.0 as *mut TestDone));
+            }
         }
     }
     cleanup();

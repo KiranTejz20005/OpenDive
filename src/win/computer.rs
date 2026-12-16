@@ -70,6 +70,11 @@ impl WinComputer {
         let before = unsafe { GetForegroundWindow() };
         let r = match shell::open(name) {
             Opened::Activated => return Ok(()),
+            Opened::Refused => {
+                return Err(format!(
+                    "refused to open {name}: that kind of link isn't allowed"
+                ));
+            }
             Opened::Launched => Ok(()),
             Opened::NeedsSearch => {
                 // Start menu search: Win, type, Enter.

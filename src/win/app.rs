@@ -494,10 +494,14 @@ pub fn run(mut cfg: Config) -> i32 {
                 Event::Tray(TrayCmd::SetKey) => app.set_key(),
                 Event::KeySaved(v) => app.key_saved(&v),
                 Event::ConfigSaved => {
+                    let old_mode = app.cfg.mode;
                     app.cfg = Config::load();
                     app.ui.speak.store(app.cfg.speak, Ordering::SeqCst);
                     ui::set_notch_provider(&app.cfg.provider);
                     app.menu();
+                    if app.cfg.mode != old_mode {
+                        app.ui.print(&format!("Mode: {}", app.cfg.mode.name()));
+                    }
                 }
                 Event::Tray(TrayCmd::OpenSettings) => {
                     app.open_settings_window(SettingsTab::General);

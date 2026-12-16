@@ -37,6 +37,10 @@ pub const MAX_POINT_CHARS: usize = 200;
 pub const MAX_OPEN_CHARS: usize = 200;
 pub const MAX_LABEL_CHARS: usize = 120;
 pub const MAX_ELEMENT_ID: u32 = 100_000;
+/// Mouse drawing per turn: strokes (`drag`, `hold mouse`) and move points
+/// while a button is held. Enforced in the brain, told to the model in the prompt.
+pub const MAX_STROKES_PER_TURN: u32 = 6;
+pub const MAX_STROKE_POINTS: u32 = 40;
 pub const GRID: i64 = 1000;
 
 const VERBS: &[&str] = &[
@@ -427,8 +431,7 @@ fn printable(s: &str) -> bool {
     !s.chars().any(|c| c.is_control())
 }
 
-const SCHEME_REFUSED: &str =
-    "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft";
+const SCHEME_REFUSED: &str = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft";
 const URL_INVALID: &str = "open_invalid_url: check the address and encode spaces as %20";
 
 /// Scheme prefix, or None. A Windows drive path (`C:\`, `C:/`) is not a scheme.
@@ -595,8 +598,7 @@ fn http_error(after_colon: &str) -> Option<&'static str> {
         Some(i) => &rest[..i],
         None => rest,
     };
-    if netloc.is_empty() || netloc.contains('@') || netloc.contains('%') || netloc.ends_with(':')
-    {
+    if netloc.is_empty() || netloc.contains('@') || netloc.contains('%') || netloc.ends_with(':') {
         return Some(URL_INVALID);
     }
     let Some((host, port)) = host_port(netloc) else {
@@ -1234,6 +1236,13 @@ fn element_line(
             let t = tail.strip_prefix(':').map(str::trim).unwrap_or(tail);
             if !quoted(t) {
                 return bad("type #N needs quoted text: type #N \"text\"".into());
+            }
+            // An odd run of backslashes makes the last quote part of the
+            // text: `type #1 "say \"hi\"` never closed its quote.
+            let body = &t[..t.len() - t.chars().next_back().map_or(0, char::len_utf8)];
+            let slashes = body.len() - body.trim_end_matches('\\').len();
+            if slashes % 2 == 1 {
+                return bad("unterminated quoted string".into());
             }
             let text = unquote(t);
             if text.is_empty() {
@@ -1940,6 +1949,30 @@ mod tests {
             panic!()
         };
         assert!(matches!(c.verb, Verb::ElPoint { ref label, .. } if label == "Send"));
+        // An escaped closing quote leaves the text open (upstream PR 782).
+        for line in [
+            r#"type #2 "say \"hi\""#,
+            r#"type #2 "end\\\""#,
+            r"write #2: 'it's done\'",
+        ] {
+            let Some(Parsed::Bad(r)) = parse_line(line, &ctx) else {
+                panic!("{line}")
+            };
+            assert_eq!(r.reason, "unterminated quoted string", "{line}");
+        }
+        // A literal quote inside, or a path that ends in a backslash, still types.
+        for (line, want) in [
+            (r#"type #2 "say \"hi\"""#, r#"say "hi""#),
+            (r#"type #2 "C:\\Temp\\""#, r"C:\Temp\"),
+        ] {
+            let Some(Parsed::Cmd(c)) = parse_line(line, &ctx) else {
+                panic!("{line}")
+            };
+            assert!(
+                matches!(c.verb, Verb::ElType { ref text, .. } if text == want),
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -2036,7 +2069,10 @@ mod tests {
         assert_eq!(opened("open \"Notes.exe\""), "Notes.exe");
         assert_eq!(opened("open \"com.apple.Notes\""), "com.apple.Notes");
         assert_eq!(opened(r#"open "C:\Users\Public""#), r"C:\Users\Public");
-        assert_eq!(opened("open \"https://example.org\""), "https://example.org");
+        assert_eq!(
+            opened("open \"https://example.org\""),
+            "https://example.org"
+        );
         assert_eq!(
             opened("open \"http://example.org/path?q=1\""),
             "http://example.org/path?q=1"
@@ -2049,7 +2085,10 @@ mod tests {
             opened("open \"https://example.org/a%20b?q=1#top\""),
             "https://example.org/a%20b?q=1#top"
         );
-        assert_eq!(opened("open \"mailto:a@example.org\""), "mailto:a@example.org");
+        assert_eq!(
+            opened("open \"mailto:a@example.org\""),
+            "mailto:a@example.org"
+        );
         assert_eq!(
             opened("open \"mailto:a@example.org?subject=Hello%20there&body=See%20you%20at%205\""),
             "mailto:a@example.org?subject=Hello%20there&body=See%20you%20at%205"

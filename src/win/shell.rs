@@ -187,19 +187,33 @@ fn execute(file: &str) -> bool {
 
 /// How `open` got there; `NeedsSearch` means the caller should try Start search.
 ///
-/// A refused link is reported as `Activated` and nothing is launched.
+/// A refused link is reported as `Refused` and nothing is launched.
 /// `NeedsSearch` would type the text into the Start menu.
 #[derive(Debug, PartialEq)]
 pub enum Opened {
     Activated,
     Launched,
     NeedsSearch,
+    /// A link the safety rules don't open (file:, javascript:, credentials...).
+    Refused,
 }
+
+/// Windows' own app links, the ones [`alias`] opens ("settings" is
+/// `ms-settings:`). They start a built-in app or a Settings page, nothing else.
+const APP_SCHEMES: [&str; 6] = [
+    "ms-settings",
+    "ms-windows-store",
+    "outlookmail",
+    "microsoft.windows.camera",
+    "ms-clock",
+    "ms-photos",
+];
 
 /// What `open` should do with a name that might be a link.
 #[derive(Debug, PartialEq)]
 enum UrlTarget {
-    /// http, https or mailto, with no credentials in the host.
+    /// http, https or mailto, with no credentials in the host, or one of
+    /// Windows' own app links ([`APP_SCHEMES`]).
     Launch,
     /// Any other scheme, `mailto://`, or `user@host` / `user:pass@host`.
     Refuse,
@@ -219,8 +233,8 @@ fn url_scheme(name: &str) -> Option<&str> {
     if i >= b.len() || b[i] != b':' {
         return None;
     }
-    // C:\Windows and C:/Windows are paths, not the scheme "c".
-    if i == 1 && b.get(i + 1).is_some_and(|c| *c == b'\\' || *c == b'/') {
+    // C:, C:\Windows and C:/Windows are paths, not the scheme "c".
+    if i == 1 && b.get(i + 1).is_none_or(|c| *c == b'\\' || *c == b'/') {
         return None;
     }
     Some(&name[..i])
@@ -247,6 +261,9 @@ fn url_target(name: &str) -> UrlTarget {
             UrlTarget::Launch
         };
     }
+    if APP_SCHEMES.contains(&scheme_l.as_str()) && !after.starts_with("//") {
+        return UrlTarget::Launch;
+    }
     if (scheme_l == "http" || scheme_l == "https")
         && after.starts_with("//")
         && !authority_has_credentials(after)
@@ -266,7 +283,7 @@ pub fn open(name: &str) -> Opened {
                 Opened::NeedsSearch
             };
         }
-        UrlTarget::Refuse => return Opened::Activated,
+        UrlTarget::Refuse => return Opened::Refused,
         UrlTarget::Name => {}
     }
     if let Some(path) = known_folder(name) {
@@ -315,6 +332,12 @@ mod tests {
         assert_eq!(url_target("Downloads"), UrlTarget::Name);
         assert_eq!(url_target(r"C:\Users\Public"), UrlTarget::Name);
         assert_eq!(url_target("Notes.exe"), UrlTarget::Name);
+        assert_eq!(url_target("D:"), UrlTarget::Name);
+        assert_eq!(url_target("d:/"), UrlTarget::Name);
+        assert_eq!(url_target("ms-settings:"), UrlTarget::Launch);
+        assert_eq!(url_target("ms-settings:bluetooth"), UrlTarget::Launch);
+        assert_eq!(url_target("MS-SETTINGS:display"), UrlTarget::Launch);
+        assert_eq!(url_target("ms-clock:"), UrlTarget::Launch);
         for name in [
             "file:///C:/Windows/notepad.exe",
             "FILE:///etc/passwd",
@@ -325,6 +348,9 @@ mod tests {
             "http://user@example.org",
             "mailto://other@example.org",
             "http:example.org",
+            "ms-settings://evil",
+            "ms-msdt:/id",
+            "search-ms:query=x",
         ] {
             assert_eq!(url_target(name), UrlTarget::Refuse, "{name}");
         }
@@ -332,7 +358,7 @@ mod tests {
 
     #[test]
     fn open_does_not_launch_or_search_refused_links() {
-        // Activated, not NeedsSearch: the caller must not type these into Start.
+        // Refused, not NeedsSearch: the caller must not type these into Start.
         for name in [
             "file:///C:/Windows/notepad.exe",
             "javascript:alert(1)",
@@ -340,7 +366,7 @@ mod tests {
             "https://user:secret@example.org",
             "  javascript:alert(1)  ",
         ] {
-            assert_eq!(open(name), Opened::Activated, "{name}");
+            assert_eq!(open(name), Opened::Refused, "{name}");
         }
     }
 }

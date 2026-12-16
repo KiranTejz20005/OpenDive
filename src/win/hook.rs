@@ -60,6 +60,20 @@ fn emit(ev: HookEvent) {
     }
 }
 
+/// True once Esc twice or a takeover should halt what the agent is doing,
+/// for loops that run a while (typing a long text).
+pub fn should_halt() -> bool {
+    AGENT_ACTIVE.load(Ordering::SeqCst)
+        && STATE
+            .get()
+            .and_then(|s| {
+                s.lock()
+                    .ok()
+                    .map(|s| s.signals.stopped() || s.signals.taken_over())
+            })
+            .unwrap_or(false)
+}
+
 fn interrupt() {
     if AGENT_ACTIVE.load(Ordering::SeqCst)
         && let Some(s) = STATE.get()
